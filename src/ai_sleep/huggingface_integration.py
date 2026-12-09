@@ -78,10 +78,18 @@ class HuggingFaceModelAdapter:
     def enable_sleep_cycles(self) -> None:
         """Enable AI Sleep cycles for the model."""
         self.sleep_enabled = True
+        if self.execution_mode == "real":
+            self.controller.measured_sleep.set_enabled(True)
 
     def disable_sleep_cycles(self) -> None:
         """Disable AI Sleep cycles for the model."""
         self.sleep_enabled = False
+        if self.execution_mode == "real":
+            self.controller.measured_sleep.set_enabled(False)
+
+    def poll_sleep_triggers(self, *, force_probe: bool = False) -> Optional[SleepTrigger]:
+        """Advance the local scheduler. A host can call this while idle."""
+        return self.controller.measured_sleep.poll(force_probe=force_probe)
 
     def initiate_light_sleep(self, duration: int = 300) -> bool:
         """
@@ -151,8 +159,15 @@ class HuggingFaceModelAdapter:
             raise RuntimeError("Inference requires real execution mode")
         if session_id is None and (continuation or active is not None):
             raise ValueError("Continuation and activity require a session ID")
+        if self.sleep_enabled:
+            self.poll_sleep_triggers()
         with self.controller.inference_access():
-            return self._infer(text, session_id, continuation, active)
+            result = self._infer(text, session_id, continuation, active)
+        if self.sleep_enabled:
+            self.poll_sleep_triggers()
+            if self.controller.model_state.recovery_required:
+                raise RuntimeError("Inference blocked because checkpoint recovery failed")
+        return result
 
     def _infer(
         self,

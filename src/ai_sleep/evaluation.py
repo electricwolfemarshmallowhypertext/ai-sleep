@@ -117,8 +117,7 @@ def answer_loss(model: Any, batches: Any) -> float:
     return total / tokens
 
 
-def general_language_loss(model: Any, tokenizer: Any) -> float:
-    """Measure next-token loss across fixed text outside the consolidation task."""
+def _general_language_batch(model: Any, tokenizer: Any) -> dict:
     import torch
     from torch.nn.utils.rnn import pad_sequence
 
@@ -131,9 +130,29 @@ def general_language_loss(model: Any, tokenizer: Any) -> float:
     attention_mask = torch.arange(input_ids.shape[1], device=model.device) < lengths[:, None]
     labels = input_ids.masked_fill(~attention_mask, -100)
     labels[:, 0] = -100
-    return answer_loss(model, (
-        {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels},
-    ))
+    return {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}
+
+
+def general_language_loss(model: Any, tokenizer: Any) -> float:
+    """Measure token-weighted loss on the fixed regression passages."""
+    return answer_loss(model, (_general_language_batch(model, tokenizer),))
+
+
+def fixed_probe_losses(model: Any, tokenizer: Any) -> Tuple[float, ...]:
+    """Measure one next-token loss per fixed passage for paired monitoring."""
+    import torch
+
+    batch = _general_language_batch(model, tokenizer)
+    labels = batch.pop("labels")[:, 1:]
+    with torch.inference_mode():
+        logits = model(**batch, use_cache=False, return_dict=True).logits[:, :-1]
+        token_loss = torch.nn.functional.cross_entropy(
+            logits.transpose(1, 2).float(), labels, reduction="none", ignore_index=-100
+        )
+        losses = token_loss.sum(dim=1) / labels.ne(-100).sum(dim=1)
+    if not torch.isfinite(losses).all().item():
+        raise ValueError("Non-finite loss on the fixed monitoring probes")
+    return tuple(losses.cpu().tolist())
 
 
 def question_prompt(question: str) -> str:

@@ -27,6 +27,47 @@ class PerformanceAlert:
     metadata: Dict[str, Any]
 
 
+class FixedProbeMonitor:
+    """Detect sustained increases on the same fixed, paired passages."""
+
+    def __init__(self) -> None:
+        self.baseline: Optional[Tuple[float, ...]] = None
+        self.degradation_streak = 0
+        self.drift_streak = 0
+
+    def reset_streaks(self) -> None:
+        self.degradation_streak = 0
+        self.drift_streak = 0
+
+    def observe(
+        self, losses: Tuple[float, ...], degradation: float, alpha: float
+    ) -> Dict[str, Any]:
+        if not losses or not np.isfinite(losses).all():
+            raise ValueError("Fixed probe losses must be finite and nonempty")
+        if self.baseline is None:
+            self.baseline = losses
+        if len(losses) != len(self.baseline):
+            raise ValueError("Fixed probe passage count changed")
+        deltas = np.asarray(losses) - np.asarray(self.baseline)
+        changed = deltas[np.abs(deltas) > 1e-6]
+        baseline_loss = float(np.mean(self.baseline))
+        loss = float(np.mean(losses))
+        p_value = 1.0
+        if len(changed):
+            increased = int(np.sum(changed > 0))
+            p_value = float(stats.binomtest(increased, len(changed), alternative="greater").pvalue)
+        degraded = loss > baseline_loss and loss >= baseline_loss * (1 + degradation)
+        self.degradation_streak = self.degradation_streak + 1 if degraded else 0
+        self.drift_streak = self.drift_streak + 1 if p_value < alpha else 0
+        return {
+            "loss": loss,
+            "baseline_loss": baseline_loss,
+            "p_value": p_value,
+            "degradation_streak": self.degradation_streak,
+            "drift_streak": self.drift_streak,
+        }
+
+
 class DriftDetector:
     """
     Detects performance drift using statistical methods.
