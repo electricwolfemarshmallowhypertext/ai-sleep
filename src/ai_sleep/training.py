@@ -8,7 +8,7 @@ from math import isfinite, log1p
 from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import Any, Iterable, Optional, Sequence, Tuple
 
 from .evaluation import answer_loss, general_language_loss, question_prompt
@@ -128,7 +128,23 @@ def _save_adapter(
         )
         if perf_counter() >= deadline:
             raise TimeoutError("Adapter checkpoint exceeded the maintenance budget")
-        staged.rename(path)
+        for attempt in range(8):
+            try:
+                staged.rename(path)
+            except PermissionError as error:
+                if (
+                    getattr(error, "winerror", None) not in (5, 32, 33)
+                    or attempt == 7
+                    or path.exists()
+                ):
+                    raise
+                # A Windows scanner can briefly hold a newly written checkpoint file.
+                delay = min(0.05 * 2 ** attempt, 0.5)
+                if perf_counter() + delay >= deadline:
+                    raise TimeoutError("Adapter checkpoint exceeded the maintenance budget") from error
+                sleep(delay)
+            else:
+                break
     return f"sha256:{weights}"
 
 
