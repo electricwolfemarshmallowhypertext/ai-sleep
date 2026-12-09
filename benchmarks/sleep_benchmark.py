@@ -229,9 +229,8 @@ class CoverageSampler:
         return [index for index, _ in batch]
 
 
-def attempt_update(adapter, arm, clock, rows, validation, checkpoint, seed, sampler):
+def attempt_update(adapter, arm, clock, rows, validation, checkpoint, seed, steps, sampler):
     controller = adapter.controller
-    steps = STEPS_PER_CYCLE // 2 if arm == "B" else STEPS_PER_CYCLE
     history = controller.model_state.maintenance_history
     if arm == "E":
         controller.measured_sleep.stage_consolidation(
@@ -326,6 +325,7 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
     backlog, previously_attempted = [], set()
     attempted_facts, retained_facts = Counter(), Counter()
     previous_rows = []
+    steps = args.steps_per_cycle // 2 if arm == "B" else args.steps_per_cycle
     for tick in range(1, 22):
         if tick <= 20:
             backlog.extend(range((tick - 1) * CHUNK, tick * CHUNK))
@@ -354,7 +354,7 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
                 sampler = CoverageSampler(
                     rows, controller.replay_observations, retained_facts, seed, tick
                 )
-            update = attempt_update(adapter, arm, tick, rows, validation, checkpoint, seed, sampler)
+            update = attempt_update(adapter, arm, tick, rows, validation, checkpoint, seed, steps, sampler)
             if update is not None:
                 if sampler is not None:
                     update["sampled_facts_by_step"] = sampler.trace
@@ -396,7 +396,7 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
     all_rows = recall(adapter.model, tokenizer, facts, range(len(facts)))
     perplexity = regression_perplexity(adapter.model, tokenizer)
     work = meter.snapshot()
-    budget_steps = 0 if arm == "A" else len(FIXED_TICKS) * STEPS_PER_CYCLE
+    budget_steps = 0 if arm == "A" else len(FIXED_TICKS) * args.steps_per_cycle
     expected_positions = budget_steps * 4 * example_length
     if arm == "E" and tuple(update["tick"] for update in updates) != ADAPTIVE_TICKS:
         raise RuntimeError("Measured knowledge events did not match the predeclared workload")
@@ -410,7 +410,7 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
         raise RuntimeError("The schedule did not expose all facts to its update windows")
     result = {
         "seed": seed, "arm": arm, "policy": ARMS[arm], "model_revision": GPT2_MODEL_REVISION,
-        "sampling": args.sampling,
+        "sampling": args.sampling, "steps_per_cycle": args.steps_per_cycle,
         "torch": torch.__version__, "device": str(adapter.model.device), "gpu_memory_bytes": None,
         "data_sha256": sha256(json.dumps([fact.__dict__ for fact in facts], sort_keys=True).encode()).hexdigest(),
         "facts_delivered": len(facts), "training_formulations_delivered": len(facts) * len(TRAIN),
@@ -440,24 +440,27 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
     )
 
 
-def summarize(output):
+def summarize(output, sleep_only=False):
+    arm_keys = tuple(arm for arm in ARMS if arm != "B" or not sleep_only)
     results = {"protocol": {
         "facts": 1000, "waves": WAVES, "holdout_questions": 2000,
         "fixed_ticks": FIXED_TICKS, "adaptive_ticks": ADAPTIVE_TICKS,
-        "adaptive_backlog_formulations": 300, "steps_per_training_arm": 300,
+        "adaptive_backlog_formulations": 300,
         "match_tolerance": MATCH_TOLERANCE,
         "compute_proxy": "padded forward positions plus twice the training positions",
         "scoring": "exact greedy first token over full vocabulary on two held-out forms per fact",
     }, "seeds": []}
     sampling_modes = set()
+    cycle_steps = set()
     for seed in SEEDS:
         arms = {
             arm: json.loads((output / str(seed) / f"{arm}.json").read_text())
-            for arm in ARMS
+            for arm in arm_keys
         }
         if len({record["data_sha256"] for record in arms.values()}) != 1:
             raise RuntimeError(f"Arms for seed {seed} did not receive the same data")
         sampling_modes.update(record.get("sampling", "random") for record in arms.values())
+        cycle_steps.update(record.get("steps_per_cycle", STEPS_PER_CYCLE) for record in arms.values())
         fixed, adaptive = arms["C"], arms["E"]
         if fixed["training_tokens"] != adaptive["training_tokens"]:
             raise RuntimeError(f"Training budgets differ on seed {seed}")
@@ -480,8 +483,12 @@ def summarize(output):
                 row["predicted_token"] for row in arm["heldout_answers"]
             ).most_common(1)[0][1]
             if "coverage" in arm:
+                draw_counts = arm["coverage"]["retained_draw_counts"]
                 per_arm[key]["coverage"] = {
-                    name: arm["coverage"][name] for name in ("attempted_facts", "retained_facts")
+                    "attempted_facts": arm["coverage"]["attempted_facts"],
+                    "retained_facts": arm["coverage"]["retained_facts"],
+                    "retained_draws": sum(draw_counts),
+                    "facts_repeated": sum(count >= 2 for count in draw_counts),
                 }
             per_arm[key]["modal_prediction_share"] = mode_count / arm["recall_total"]
             per_arm[key]["rejected_updates"] = sum(
@@ -504,13 +511,17 @@ def summarize(output):
             "meets_adaptive_target": qualifies,
         })
         print(
-            f"seed={seed} A/B/C/E=" + "/".join(str(arms[a]["recall_correct"]) for a in ARMS)
+            f"seed={seed} {'/'.join(arm_keys)}="
+            + "/".join(str(arms[arm]["recall_correct"]) for arm in arm_keys)
             + f" of 2000, E-C={gain:+.2f} pp, E/C proxy={ratio:.6f}",
             flush=True,
         )
     if len(sampling_modes) != 1:
         raise RuntimeError("Cannot summarize reports from different sampling modes")
+    if len(cycle_steps) != 1:
+        raise RuntimeError("Cannot summarize reports from different training budgets")
     results["protocol"]["sampling"] = sampling_modes.pop()
+    results["protocol"]["steps_per_training_arm"] = cycle_steps.pop() * len(FIXED_TICKS)
     results["mean_adaptive_minus_fixed_pp"] = mean(
         row["adaptive_minus_fixed_recall_pp"] for row in results["seeds"]
     )
@@ -521,6 +532,7 @@ def summarize(output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--sleep-only", action="store_true", help="Run or summarize only static, fixed, and adaptive arms")
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
     run.add_argument("--model-path", type=Path, required=True)
@@ -528,11 +540,16 @@ def main():
     run.add_argument("--seed", type=int, required=True, choices=SEEDS)
     run.add_argument("--threads", type=int, default=4)
     run.add_argument("--sampling", choices=("random", "coverage"), default="random")
+    run.add_argument("--steps-per-cycle", type=int, default=STEPS_PER_CYCLE)
     sub.add_parser("summarize")
     args = parser.parse_args()
     if args.command == "summarize":
-        summarize(args.output)
+        summarize(args.output, args.sleep_only)
         return
+    if not 1 <= args.steps_per_cycle <= 100:
+        parser.error("--steps-per-cycle must be from 1 to 100")
+    if not args.sleep_only and args.steps_per_cycle % 2:
+        parser.error("--steps-per-cycle must be even when the continuous arm is included")
     if not args.model_path.is_dir():
         parser.error("--model-path must be a local GPT-2 snapshot directory")
     args.model_path = args.model_path.resolve()
@@ -543,6 +560,8 @@ def main():
     # Reverse the relative order of fixed/adaptive on the middle seed.
     order = ("A", "B", "E", "C") if args.seed == 43 else ("A", "B", "C", "E")
     for arm in order:
+        if arm == "B" and args.sleep_only:
+            continue
         report_path = reports / f"{arm}.json"
         if not report_path.is_file():
             if (checkpoint_root / arm).exists():
@@ -552,6 +571,8 @@ def main():
             existing = json.loads(report_path.read_text(encoding="utf-8"))
             if existing.get("sampling", "random") != args.sampling:
                 raise ValueError(f"Existing report at {report_path} uses a different sampler")
+            if existing.get("steps_per_cycle", STEPS_PER_CYCLE) != args.steps_per_cycle:
+                raise ValueError(f"Existing report at {report_path} uses a different training budget")
 
 
 if __name__ == "__main__":
