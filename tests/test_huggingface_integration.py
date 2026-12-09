@@ -2,8 +2,11 @@
 Unit tests for HuggingFace integration.
 """
 
+import sys
 import unittest
 import warnings
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from src.ai_sleep.huggingface_integration import (
     HuggingFaceModelAdapter,
@@ -20,7 +23,11 @@ class TestHuggingFaceModelAdapter(unittest.TestCase):
         """Set up test fixtures."""
         # Use None for model to avoid requiring transformers library
         self.adapter = HuggingFaceModelAdapter(
-            model=None, model_id="test-model", enable_monitoring=True, auto_adapt=True
+            model=None,
+            model_id="test-model",
+            enable_monitoring=True,
+            auto_adapt=True,
+            execution_mode="mock",
         )
 
     def test_initialization(self):
@@ -125,14 +132,39 @@ class TestCreateSleepEnabledModel(unittest.TestCase):
         self.assertEqual(adapter.model_id, "gpt2")
         self.assertIsNone(adapter.model)
 
-    def test_create_with_loading_mock(self):
-        """Test creating adapter with load_model=True (will use mock)."""
-        # This will warn about transformers not available, but should work
-        with warnings.catch_warnings(record=True):
-            warnings.simplefilter("always")
-            adapter = create_sleep_enabled_model("gpt2", load_model=True)
+    def test_explicit_mock_needs_no_transformers(self):
+        with patch.dict(sys.modules, {"transformers": None}):
+            adapter = create_sleep_enabled_model("gpt2", execution_mode="mock")
 
-        self.assertIsInstance(adapter, HuggingFaceModelAdapter)
+        self.assertEqual(adapter.controller.execution_mode, "mock")
+        self.assertIsNone(adapter.model)
+        with self.assertRaisesRegex(RuntimeError, "real execution"):
+            adapter.infer("This stays in mock mode.")
+
+    def test_real_load_error_raises_in_both_public_call_forms(self):
+        failure = OSError("model files unavailable")
+        loader = Mock()
+        loader.from_pretrained.side_effect = failure
+        transformers = SimpleNamespace(
+            AutoModelForCausalLM=loader, AutoTokenizer=Mock()
+        )
+
+        with patch.dict(sys.modules, {"transformers": transformers}):
+            for kwargs in ({"execution_mode": "real"}, {"load_model": True}):
+                with self.subTest(kwargs=kwargs), self.assertRaises(OSError) as caught:
+                    create_sleep_enabled_model("gpt2", local_files_only=True, **kwargs)
+                self.assertIs(caught.exception, failure)
+
+        transformers.AutoTokenizer.from_pretrained.assert_not_called()
+
+    def test_real_load_propagates_missing_dependency(self):
+        with patch.dict(sys.modules, {"transformers": None}):
+            with self.assertRaises(ImportError):
+                create_sleep_enabled_model("gpt2", execution_mode="real")
+
+    def test_conflicting_execution_modes_raise(self):
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            create_sleep_enabled_model("gpt2", load_model=True, execution_mode="mock")
 
 
 class TestConfigureOptimalSleepSchedule(unittest.TestCase):

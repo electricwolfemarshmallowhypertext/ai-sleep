@@ -44,7 +44,8 @@ setup(
         "scipy>=1.7.0",
     ],
     extras_require={
-        "huggingface": ["transformers>=4.20.0"],
+        "huggingface": ["transformers>=4.20.0", "torch>=2.0.0"],
+        "training": ["transformers>=4.40.0", "torch>=2.0.0", "peft>=0.10.0"],
         "dev": [
             "pytest>=7.0.0",
             "pytest-cov>=3.0.0",

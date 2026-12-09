@@ -82,3 +82,27 @@ dmypy.json
 
 # Cython debug symbols
 cython_debug/
+
+# Local model caches, checkpoints, and experiment outputs
+/hf-cache/
+/checkpoints/
+/runs/
+/outputs/
+/benchmarks/results/
+/*.safetensors
+/*.ckpt
+/*.pt
+/*.pth
+/*.onnx
+
+# Local environment overrides
+.env.*
+!.env.example
+!.env.sample
+
+# Windows Explorer metadata
+Thumbs.db
+Desktop.ini
+
+# Local project planning
+/docs/technical_execution_map.md

@@ -56,13 +56,21 @@ class AISleepController:
         performance_monitor (LMPerformanceMonitor): Performance tracking
 
     Example:
-        >>> controller = AISleepController("gpt-neo-125M")
+        >>> controller = AISleepController("gpt-neo-125M", execution_mode="mock")
         >>> controller.configure_light_sleep(duration=300, strategies=[...])
         >>> controller.initiate_sleep(SleepTrigger.SCHEDULED)
     """
 
     def __init__(
-        self, model_id: str, enable_monitoring: bool = True, auto_adapt: bool = True
+        self,
+        model_id: str,
+        enable_monitoring: bool = True,
+        auto_adapt: bool = True,
+        *,
+        model: Any = None,
+        tokenizer: Any = None,
+        execution_mode: str = "mock",
+        model_revision: Optional[str] = None,
     ):
         """
         Initialize AI Sleep Controller.
@@ -71,18 +79,31 @@ class AISleepController:
             model_id: Unique identifier for the model
             enable_monitoring: Whether to enable performance monitoring
             auto_adapt: Whether to enable adaptive learning
+            model: Loaded causal language model for real execution
+            tokenizer: Tokenizer for the loaded model
+            execution_mode: "real" for local inference or "mock" for simulation
+            model_revision: Revision of the loaded model
         """
+        if execution_mode not in ("real", "mock"):
+            raise ValueError("execution_mode must be 'real' or 'mock'")
+        if execution_mode == "real" and (model is None or tokenizer is None):
+            raise ValueError("Real execution requires a loaded model and tokenizer")
+
         self.model_id = model_id
-        self.model_state = LMModelState(model_id=model_id)
+        self.model = model
+        self.tokenizer = tokenizer
+        self.execution_mode = execution_mode
+        self.model_state = LMModelState(model_id=model_id, model_revision=model_revision)
         self.enable_monitoring = enable_monitoring
         self.auto_adapt = auto_adapt
 
         # Performance monitoring
         if enable_monitoring:
             self.performance_monitor = LMPerformanceMonitor(model_id=model_id)
-            self.performance_monitor.register_alert_callback(
-                self._handle_performance_alert
-            )
+            if self.execution_mode == "mock":
+                self.performance_monitor.register_alert_callback(
+                    self._handle_performance_alert
+                )
         else:
             self.performance_monitor = None
 
@@ -236,11 +257,12 @@ class AISleepController:
         self.model_state.transition_to(mode)
         self.last_sleep_time = datetime.now()
 
-        # Apply optimizations based on mode
-        if mode == SleepMode.LIGHT_SLEEP:
-            self._execute_light_sleep()
-        elif mode == SleepMode.DEEP_SLEEP:
-            self._execute_deep_sleep()
+        # Real maintenance will be added separately from the inference lifecycle.
+        if self.execution_mode == "mock":
+            if mode == SleepMode.LIGHT_SLEEP:
+                self._execute_light_sleep()
+            elif mode == SleepMode.DEEP_SLEEP:
+                self._execute_deep_sleep()
 
         self.total_sleep_cycles += 1
 

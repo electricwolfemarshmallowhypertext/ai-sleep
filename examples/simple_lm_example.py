@@ -11,13 +11,19 @@ a language model. It shows how to:
 """
 
 import sys
+import argparse
 import time
 from pathlib import Path
 
 # Add src to path for development
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from ai_sleep import AISleepController, LMPerformanceMonitor
+from ai_sleep import AISleepController
+from ai_sleep.huggingface_integration import (
+    GPT2_MODEL_ID,
+    GPT2_MODEL_REVISION,
+    create_sleep_enabled_model,
+)
 from ai_sleep.model_state import SleepMode
 from ai_sleep.sleep_controller import SleepTrigger, OptimizationStrategy
 
@@ -55,8 +61,34 @@ def simulate_model_inference(controller, num_iterations=10):
         time.sleep(0.1)  # Simulate processing time
 
 
-def main():
-    """Main example execution."""
+def run_real_model(model_path, offline):
+    """Exercise GPT-2 inference, telemetry, and the controller's sleep state."""
+    adapter = create_sleep_enabled_model(
+        model_path,
+        execution_mode="real",
+        revision=GPT2_MODEL_REVISION,
+        local_files_only=offline,
+    )
+    adapter.enable_sleep_cycles()
+
+    prompt = "The capital of France is"
+    output = adapter.infer(prompt)
+    token = output.logits[0, -1].argmax().item()
+    print(f"Next token: {adapter.tokenizer.decode([token])!r}")
+    print(f"Logits shape: {tuple(output.logits.shape)}")
+    for metric, samples in adapter.controller.model_state.performance_metrics.items():
+        if samples:
+            print(f"{metric}: {samples[-1]:.6g}")
+
+    adapter.initiate_light_sleep()
+    print(f"Controller mode: {adapter.get_model_status()['current_mode']}")
+    adapter.wake_model()
+    print(f"Controller mode: {adapter.get_model_status()['current_mode']}")
+    adapter.infer(prompt)
+
+
+def run_mock_model():
+    """Demonstrate simulated maintenance with explicit mock execution."""
 
     print("=" * 60)
     print("AI Sleep Constructs - Simple Language Model Example")
@@ -65,7 +97,10 @@ def main():
     # Step 1: Create a sleep controller
     print("\n1. Creating AISleepController...")
     controller = AISleepController(
-        model_id="gpt-neo-125M", enable_monitoring=True, auto_adapt=True
+        model_id="gpt-neo-125M",
+        enable_monitoring=True,
+        auto_adapt=True,
+        execution_mode="mock",
     )
     print(f"   ✓ Controller created for model: {controller.model_id}")
     print(f"   ✓ Current mode: {controller.model_state.current_mode.value}")
@@ -226,6 +261,18 @@ def main():
     print("\n" + "=" * 60)
     print("Example completed successfully!")
     print("=" * 60)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("real", "mock"), default="mock")
+    parser.add_argument("--model-path", default=GPT2_MODEL_ID)
+    parser.add_argument("--offline", action="store_true")
+    args = parser.parse_args()
+    if args.mode == "real":
+        run_real_model(args.model_path, args.offline)
+    else:
+        run_mock_model()
 
 
 if __name__ == "__main__":

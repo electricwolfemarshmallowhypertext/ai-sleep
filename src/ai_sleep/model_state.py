@@ -63,6 +63,8 @@ class LMModelState:
         model_id: str,
         initial_mode: SleepMode = SleepMode.AWAKE,
         track_history: bool = True,
+        *,
+        model_revision: Optional[str] = None,
     ):
         """
         Initialize model state tracker.
@@ -71,8 +73,10 @@ class LMModelState:
             model_id: Unique identifier for this model instance
             initial_mode: Starting sleep mode (default: AWAKE)
             track_history: Whether to maintain state history (default: True)
+            model_revision: Revision of the loaded model, if known
         """
         self.model_id = model_id
+        self.model_revision = model_revision
         self.current_mode = initial_mode
         self.track_history = track_history
         self.state_history: List[StateSnapshot] = []
@@ -305,6 +309,7 @@ class LMModelState:
 
         state_dict = {
             "model_id": self.model_id,
+            "model_revision": self.model_revision,
             "current_mode": self.current_mode.value,
             "kv_cache": self.kv_cache,
             "attention_heads": self.attention_heads,
@@ -342,6 +347,7 @@ class LMModelState:
         instance = cls(
             model_id=state_dict["model_id"],
             initial_mode=SleepMode(state_dict["current_mode"]),
+            model_revision=state_dict.get("model_revision"),
         )
 
         instance.kv_cache = state_dict["kv_cache"]
@@ -369,6 +375,7 @@ class LMModelState:
         """
         return {
             "model_id": self.model_id,
+            "model_revision": self.model_revision,
             "current_mode": self.current_mode.value,
             "sleep_cycle_count": self.sleep_cycle_count,
             "kv_cache_entries": len(self.kv_cache),
