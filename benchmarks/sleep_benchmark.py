@@ -136,12 +136,12 @@ class WorkMeter:
         }
 
 
-def recall(model, tokenizer, facts, indexes):
+def recall(model, tokenizer, facts, indexes, *, forms=HOLDOUT):
     """Score an exact greedy first-token answer over the full GPT-2 vocabulary."""
     queries = [
         (index, form.format(name=facts[index].name), facts[index].answer)
         for index in indexes
-        for form in HOLDOUT
+        for form in forms
     ]
     examples = []
     # Equal-length buckets avoid padding effects on GPT-2's absolute positions.
