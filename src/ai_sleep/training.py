@@ -9,9 +9,13 @@ from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
 from time import perf_counter, sleep
-from typing import Any, Iterable, Optional, Sequence, Tuple
+from typing import Any, Callable, Iterable, Optional, Sequence, Tuple
 
 from .evaluation import answer_loss, general_language_loss, question_prompt
+
+
+# The sampler returns indexes into the concatenated new and replay pools.
+BatchSampler = Callable[[int, int], Sequence[int]]
 
 
 @dataclass(frozen=True)
@@ -220,6 +224,7 @@ def consolidate_model(
     seed: int,
     deadline: float,
     report: dict,
+    batch_sampler: Optional[BatchSampler] = None,
 ) -> Tuple[Any, str]:
     """Train a disposable model and save it only after validation."""
     import torch
@@ -253,6 +258,7 @@ def consolidate_model(
     rng = Random(seed)
     fresh = [_encode(tokenizer, row.question, row.answer) for row in new]
     previous = [_encode(tokenizer, row.question, row.answer) for row in replay]
+    encoded = fresh + previous
     dev = [_encode(tokenizer, question, answer) for question, answer in validation]
     pad_id = tokenizer.eos_token_id
 
@@ -287,8 +293,18 @@ def consolidate_model(
             raise TimeoutError("Consolidation training exceeded its budget")
         old_count = 2 if previous else 0
         new_count = 4 - old_count
-        rows = rng.choices(fresh, k=new_count) + rng.choices(previous, k=old_count)
-        rng.shuffle(rows)
+        if batch_sampler is None:
+            rows = rng.choices(fresh, k=new_count) + rng.choices(previous, k=old_count)
+            rng.shuffle(rows)
+        else:
+            indexes = batch_sampler(new_count, old_count)
+            if (
+                len(indexes) != new_count + old_count
+                or any(not 0 <= index < len(encoded) for index in indexes)
+                or sum(index < len(fresh) for index in indexes) != new_count
+            ):
+                raise ValueError("Batch sampler did not preserve the new/replay split")
+            rows = [encoded[index] for index in indexes]
         batch = _batch(rows, candidate, pad_id)
         optimizer.zero_grad(set_to_none=True)
         loss = candidate(**batch, use_cache=False, return_dict=True).loss

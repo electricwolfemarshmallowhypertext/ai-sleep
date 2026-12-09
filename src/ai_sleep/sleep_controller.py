@@ -25,7 +25,7 @@ from .evaluation import (
 from .model_state import LMModelState, ModelCheckpoint, SleepMode
 from .performance_monitor import LMPerformanceMonitor, PerformanceAlert
 from .sleep_triggers import MeasuredSleep, SleepTrigger
-from .training import Observation, consolidate_model
+from .training import BatchSampler, Observation, consolidate_model
 
 
 class OptimizationStrategy(Enum):
@@ -368,6 +368,7 @@ class AISleepController:
         duration: Optional[float] = None,
         trigger: SleepTrigger = SleepTrigger.MANUAL,
         measurements: Optional[Dict[str, Any]] = None,
+        batch_sampler: Optional[BatchSampler] = None,
     ) -> bool:
         """Train and validate a local LoRA candidate during exclusive deep sleep."""
         if self.execution_mode != "real":
@@ -381,7 +382,7 @@ class AISleepController:
             candidate, revision = consolidate_model(
                 self.model, self.tokenizer, approved, replay, held_out, path,
                 self.base_model_revision, steps=steps, seed=seed, deadline=deadline,
-                report=report,
+                report=report, batch_sampler=batch_sampler,
             )
             self.model = candidate
             self.adapter_checkpoint = path

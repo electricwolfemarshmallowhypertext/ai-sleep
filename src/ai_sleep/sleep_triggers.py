@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence, Tuple, Union
 from .evaluation import fixed_probe_losses, require_finite_tensors
 from .model_state import SleepMode
 from .performance_monitor import FixedProbeMonitor
-from .training import Observation, validate_observations
+from .training import BatchSampler, Observation, validate_observations
 
 if TYPE_CHECKING:
     from .sleep_controller import AISleepController
@@ -50,6 +50,7 @@ class QueuedConsolidation:
     checkpoint_dir: Path
     steps: int
     seed: int
+    batch_sampler: Optional[BatchSampler] = None
 
 
 class MeasuredSleep:
@@ -126,6 +127,7 @@ class MeasuredSleep:
         checkpoint_dir: Union[str, Path],
         steps: int = 100,
         seed: int = 42,
+        batch_sampler: Optional[BatchSampler] = None,
     ) -> None:
         """Stage the complete set of approved new examples for one deep cycle."""
         if not isinstance(steps, int) or not 1 <= steps <= 100:
@@ -136,7 +138,7 @@ class MeasuredSleep:
         rows, probes = tuple(observations), tuple(validation)
         with self._gate:
             validate_observations(rows, self.controller.replay_observations, probes)
-            self._training = QueuedConsolidation(rows, probes, checkpoint, steps, seed)
+            self._training = QueuedConsolidation(rows, probes, checkpoint, steps, seed, batch_sampler)
             self._training_failed = False
 
     def poll(self, *, force_probe: bool = False) -> Optional[SleepTrigger]:
@@ -284,7 +286,7 @@ class MeasuredSleep:
                 started = controller.consolidate(
                     training.observations, training.validation, checkpoint_dir=training.checkpoint_dir,
                     steps=training.steps, seed=training.seed, trigger=trigger,
-                    measurements=measurements,
+                    measurements=measurements, batch_sampler=training.batch_sampler,
                 )
             else:
                 started = controller._run_real_sleep(

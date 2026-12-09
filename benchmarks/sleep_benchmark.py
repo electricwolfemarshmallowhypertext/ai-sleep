@@ -4,6 +4,7 @@ import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from hashlib import sha256
+from heapq import heapify, heappop, heappush
 from itertools import product
 import json
 import math
@@ -193,13 +194,49 @@ def training_data(facts, indexes, rng):
     return observations, calibration
 
 
-def attempt_update(adapter, arm, clock, rows, validation, checkpoint, seed):
+class CoverageSampler:
+    """Use each pool's slots on the least-practiced facts, rotating question forms."""
+
+    def __init__(self, new, replay, retained, seed, tick):
+        self.rng = Random(seed + 1000 * tick)
+        self.trace = []
+        self.forms = defaultdict(list)
+        for index, row in enumerate(new + replay):
+            fact = int(row.source.rsplit("/", 1)[-1])
+            self.forms[fact].append(index)
+        self.offsets = {
+            fact: Random(seed + fact).randrange(len(indexes))
+            for fact, indexes in self.forms.items()
+        }
+        self.pools = ([], [])
+        for fact, indexes in self.forms.items():
+            pool = self.pools[indexes[0] >= len(new)]
+            pool.append((retained[fact], self.rng.random(), fact))
+        for pool in self.pools:
+            heapify(pool)
+
+    def __call__(self, new_count, old_count):
+        batch = []
+        for pool, slots in zip(self.pools, (new_count, old_count)):
+            for _ in range(slots):
+                count, _, fact = heappop(pool)
+                indexes = self.forms[fact]
+                index = indexes[(self.offsets[fact] + count) % len(indexes)]
+                batch.append((index, fact))
+                heappush(pool, (count + 1, self.rng.random(), fact))
+        self.rng.shuffle(batch)
+        self.trace.append([fact for _, fact in batch])
+        return [index for index, _ in batch]
+
+
+def attempt_update(adapter, arm, clock, rows, validation, checkpoint, seed, sampler):
     controller = adapter.controller
     steps = STEPS_PER_CYCLE // 2 if arm == "B" else STEPS_PER_CYCLE
     history = controller.model_state.maintenance_history
     if arm == "E":
         controller.measured_sleep.stage_consolidation(
-            rows, validation, checkpoint_dir=checkpoint, steps=steps, seed=seed
+            rows, validation, checkpoint_dir=checkpoint, steps=steps, seed=seed,
+            batch_sampler=sampler,
         )
         trigger = adapter.poll_sleep_triggers(force_probe=True)
         if trigger is None:
@@ -214,6 +251,7 @@ def attempt_update(adapter, arm, clock, rows, validation, checkpoint, seed):
             controller.consolidate(
                 rows, validation, checkpoint_dir=checkpoint, steps=steps, seed=seed,
                 trigger=SleepTrigger.SCHEDULED, measurements={"scheduled": {"tick": clock}},
+                batch_sampler=sampler,
             )
         except ValueError as error:
             if "within the fixed probe limit" not in str(error):
@@ -228,6 +266,7 @@ def attempt_update(adapter, arm, clock, rows, validation, checkpoint, seed):
                 adapter.model, adapter.tokenizer, rows, controller.replay_observations,
                 validation, checkpoint, controller.base_model_revision,
                 steps=steps, seed=seed, deadline=perf_counter() + 1800, report=operation,
+                batch_sampler=sampler,
             )
         except ValueError as error:
             if "within the fixed probe limit" not in str(error):
@@ -285,6 +324,7 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
     wall_start = perf_counter()
     inference_times, updates, snapshots = [], [], []
     backlog, previously_attempted = [], set()
+    attempted_facts, retained_facts = Counter(), Counter()
     previous_rows = []
     for tick in range(1, 22):
         if tick <= 20:
@@ -309,8 +349,18 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
             rows, validation = training_data(facts, backlog, Random(seed + 100_000 + tick))
             checkpoint = checkpoint_root / arm / f"tick-{tick:02}"
             started = perf_counter()
-            update = attempt_update(adapter, arm, tick, rows, validation, checkpoint, seed)
+            sampler = None
+            if args.sampling == "coverage":
+                sampler = CoverageSampler(
+                    rows, controller.replay_observations, retained_facts, seed, tick
+                )
+            update = attempt_update(adapter, arm, tick, rows, validation, checkpoint, seed, sampler)
             if update is not None:
+                if sampler is not None:
+                    update["sampled_facts_by_step"] = sampler.trace
+                    attempted_facts.update(fact for batch in sampler.trace for fact in batch)
+                    kept_steps = update["selected_step"] if update["status"] == "success" else 0
+                    retained_facts.update(fact for batch in sampler.trace[:kept_steps] for fact in batch)
                 update.update(tick=tick, new_facts=len(backlog), elapsed_seconds=perf_counter() - started)
                 if arm != "B":
                     event = controller.model_state.maintenance_history[-1]
@@ -360,6 +410,7 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
         raise RuntimeError("The schedule did not expose all facts to its update windows")
     result = {
         "seed": seed, "arm": arm, "policy": ARMS[arm], "model_revision": GPT2_MODEL_REVISION,
+        "sampling": args.sampling,
         "torch": torch.__version__, "device": str(adapter.model.device), "gpu_memory_bytes": None,
         "data_sha256": sha256(json.dumps([fact.__dict__ for fact in facts], sort_keys=True).encode()).hexdigest(),
         "facts_delivered": len(facts), "training_formulations_delivered": len(facts) * len(TRAIN),
@@ -375,6 +426,12 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
         "recall": fraction_correct(all_rows),
         "updates": updates, "snapshots": snapshots, "heldout_answers": all_rows,
     }
+    if args.sampling == "coverage":
+        result["coverage"] = {
+            "attempted_facts": len(attempted_facts),
+            "retained_facts": len(retained_facts),
+            "retained_draw_counts": [retained_facts[index] for index in range(len(facts))],
+        }
     save_json(report_path, result)
     print(
         f"seed={seed} arm={arm} final={result['recall_correct']}/{result['recall_total']} "
@@ -392,6 +449,7 @@ def summarize(output):
         "compute_proxy": "padded forward positions plus twice the training positions",
         "scoring": "exact greedy first token over full vocabulary on two held-out forms per fact",
     }, "seeds": []}
+    sampling_modes = set()
     for seed in SEEDS:
         arms = {
             arm: json.loads((output / str(seed) / f"{arm}.json").read_text())
@@ -399,6 +457,7 @@ def summarize(output):
         }
         if len({record["data_sha256"] for record in arms.values()}) != 1:
             raise RuntimeError(f"Arms for seed {seed} did not receive the same data")
+        sampling_modes.update(record.get("sampling", "random") for record in arms.values())
         fixed, adaptive = arms["C"], arms["E"]
         if fixed["training_tokens"] != adaptive["training_tokens"]:
             raise RuntimeError(f"Training budgets differ on seed {seed}")
@@ -420,6 +479,10 @@ def summarize(output):
             mode_count = Counter(
                 row["predicted_token"] for row in arm["heldout_answers"]
             ).most_common(1)[0][1]
+            if "coverage" in arm:
+                per_arm[key]["coverage"] = {
+                    name: arm["coverage"][name] for name in ("attempted_facts", "retained_facts")
+                }
             per_arm[key]["modal_prediction_share"] = mode_count / arm["recall_total"]
             per_arm[key]["rejected_updates"] = sum(
                 row["status"] == "failed" for row in arm["updates"]
@@ -445,6 +508,9 @@ def summarize(output):
             + f" of 2000, E-C={gain:+.2f} pp, E/C proxy={ratio:.6f}",
             flush=True,
         )
+    if len(sampling_modes) != 1:
+        raise RuntimeError("Cannot summarize reports from different sampling modes")
+    results["protocol"]["sampling"] = sampling_modes.pop()
     results["mean_adaptive_minus_fixed_pp"] = mean(
         row["adaptive_minus_fixed_recall_pp"] for row in results["seeds"]
     )
@@ -461,6 +527,7 @@ def main():
     run.add_argument("--checkpoints", type=Path, required=True)
     run.add_argument("--seed", type=int, required=True, choices=SEEDS)
     run.add_argument("--threads", type=int, default=4)
+    run.add_argument("--sampling", choices=("random", "coverage"), default="random")
     sub.add_parser("summarize")
     args = parser.parse_args()
     if args.command == "summarize":
@@ -481,6 +548,10 @@ def main():
             if (checkpoint_root / arm).exists():
                 raise FileExistsError(f"Incomplete prior arm at {checkpoint_root / arm}; use a new checkpoint root")
             run_arm(args, args.seed, arm, report_path, checkpoint_root)
+        else:
+            existing = json.loads(report_path.read_text(encoding="utf-8"))
+            if existing.get("sampling", "random") != args.sampling:
+                raise ValueError(f"Existing report at {report_path} uses a different sampler")
 
 
 if __name__ == "__main__":

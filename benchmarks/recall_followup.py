@@ -49,6 +49,8 @@ def collapse(rows, tokenizer):
 
 def exposure(arm_report, checkpoint_root):
     """Reconstruct the original draws and retain only published update prefixes."""
+    if arm_report.get("sampling", "random") != "random":
+        raise ValueError("Exposure reconstruction requires the original random sampler")
     retained = Counter()
     all_draws = Counter()
     replay = []
