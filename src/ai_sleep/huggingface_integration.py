@@ -3,11 +3,13 @@ Hugging Face model loading and instrumented inference for the sleep controller.
 """
 
 import warnings
+from pathlib import Path
 from time import perf_counter
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 from .sleep_controller import AISleepController, OptimizationStrategy, SleepTrigger
 from .model_state import SessionCache, SleepMode
+from .training import load_adapter
 
 
 GPT2_MODEL_ID = "openai-community/gpt2"
@@ -43,7 +45,6 @@ class HuggingFaceModelAdapter:
         execution_mode: str = "mock",
         model_revision: Optional[str] = None,
     ):
-        self.model = model
         self.tokenizer = tokenizer
         self.model_id = model_id
         self.execution_mode = execution_mode
@@ -62,6 +63,10 @@ class HuggingFaceModelAdapter:
 
         if model is not None and hasattr(model, "config"):
             self._extract_model_config()
+
+    @property
+    def model(self) -> Any:
+        return self.controller.model
 
     def _extract_model_config(self) -> None:
         """Extract relevant configuration from HuggingFace model."""
@@ -285,6 +290,7 @@ def create_sleep_enabled_model(
     execution_mode: Optional[str] = None,
     revision: Optional[str] = None,
     local_files_only: bool = False,
+    adapter_path: Optional[Union[str, Path]] = None,
 ) -> HuggingFaceModelAdapter:
     """Wrap a local Transformers model or select mock execution.
 
@@ -296,6 +302,9 @@ def create_sleep_enabled_model(
         execution_mode = "real" if load_model else "mock"
     elif load_model is not None and load_model != (execution_mode == "real"):
         raise ValueError("load_model conflicts with execution_mode")
+
+    if adapter_path is not None and execution_mode != "real":
+        raise ValueError("An adapter checkpoint requires real execution mode")
 
     model = tokenizer = model_revision = None
     if execution_mode == "real":
@@ -311,7 +320,11 @@ def create_sleep_enabled_model(
             local_files_only=local_files_only,
         )
 
-    return HuggingFaceModelAdapter(
+    base_revision = model_revision
+    if adapter_path is not None:
+        model, model_revision, replay = load_adapter(model, Path(adapter_path), base_revision)
+
+    adapter = HuggingFaceModelAdapter(
         model=model,
         model_id=model_name_or_path,
         enable_monitoring=enable_monitoring,
@@ -320,6 +333,11 @@ def create_sleep_enabled_model(
         execution_mode=execution_mode,
         model_revision=model_revision,
     )
+    if adapter_path is not None:
+        adapter.controller.base_model_revision = base_revision
+        adapter.controller.adapter_checkpoint = Path(adapter_path).resolve()
+        adapter.controller.replay_observations = replay
+    return adapter
 
 
 def configure_optimal_sleep_schedule(

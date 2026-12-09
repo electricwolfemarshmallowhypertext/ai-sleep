@@ -12,7 +12,7 @@ from math import log1p
 from pathlib import Path
 from threading import Lock, RLock
 from time import perf_counter
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from .evaluation import (
@@ -24,6 +24,7 @@ from .evaluation import (
 )
 from .model_state import LMModelState, ModelCheckpoint, SleepMode
 from .performance_monitor import LMPerformanceMonitor, PerformanceAlert
+from .training import Observation, consolidate_model
 
 
 class SleepTrigger(Enum):
@@ -113,6 +114,9 @@ class AISleepController:
         self._active_inference = False
         self._parameter_versions = None
         self._validated_probe: Optional[Tuple[float, Any]] = None
+        self.base_model_revision = model_revision
+        self.adapter_checkpoint: Optional[Path] = None
+        self.replay_observations: Tuple[Observation, ...] = ()
 
         # Performance monitoring
         if enable_monitoring:
@@ -344,6 +348,44 @@ class AISleepController:
         candidate = ModelCheckpoint(Path(path).resolve(), digest, f"sha256:{digest}")
         return self._run_real_sleep(SleepTrigger.MANUAL, SleepMode.DEEP_SLEEP, candidate)
 
+    def consolidate(
+        self,
+        observations: Sequence[Observation],
+        validation: Sequence[Tuple[str, str]],
+        *,
+        checkpoint_dir: Union[str, Path],
+        steps: int = 100,
+        seed: int = 42,
+        duration: Optional[float] = None,
+    ) -> bool:
+        """Train and validate a local LoRA candidate during exclusive deep sleep."""
+        if self.execution_mode != "real":
+            raise RuntimeError("Consolidation requires real execution mode")
+        approved = tuple(observations)
+        held_out = tuple(validation)
+        path = Path(checkpoint_dir).resolve()
+
+        def train_candidate(deadline: float, report: Dict[str, Any]) -> None:
+            replay = self.replay_observations
+            candidate, revision = consolidate_model(
+                self.model, self.tokenizer, approved, replay, held_out, path,
+                self.base_model_revision, steps=steps, seed=seed, deadline=deadline,
+                report=report,
+            )
+            self.model = candidate
+            self.adapter_checkpoint = path
+            self.replay_observations = replay + approved
+            self.model_state.model_revision = revision
+            self.model_state.invalidate_session_caches()
+            # Phase 2 state-dict checkpoints are tied to the previous model instance.
+            self.model_state.validated_checkpoint = None
+            self._validated_probe = None
+
+        return self._run_real_sleep(
+            SleepTrigger.MANUAL, SleepMode.DEEP_SLEEP,
+            duration=duration, consolidation=train_candidate,
+        )
+
     def _run_real_sleep(
         self,
         trigger: SleepTrigger,
@@ -351,6 +393,7 @@ class AISleepController:
         candidate: Optional[ModelCheckpoint] = None,
         *,
         duration: Optional[float] = None,
+        consolidation: Optional[Callable[[float, Dict[str, Any]], None]] = None,
     ) -> bool:
         if mode not in (SleepMode.LIGHT_SLEEP, SleepMode.DEEP_SLEEP):
             raise ValueError("Maintenance requires a light or deep sleep mode")
@@ -387,6 +430,8 @@ class AISleepController:
                     for callback in self.sleep_callbacks["on_sleep_start"]:
                         callback(mode, trigger)
                     for strategy in config["strategies"]:
+                        if consolidation is not None and strategy == OptimizationStrategy.SEMANTIC_CONSOLIDATION:
+                            continue
                         operation = {"name": strategy.value, "status": "skipped"}
                         operations.append(operation)
                         if (
@@ -402,6 +447,15 @@ class AISleepController:
                         operation = {"name": "checkpoint", "status": "failed"}
                         operations.append(operation)
                         self._apply_real_checkpoint(candidate, deadline, operation)
+                    if consolidation is not None:
+                        operation = {"name": OptimizationStrategy.SEMANTIC_CONSOLIDATION.value, "status": "failed"}
+                        operations.append(operation)
+                        try:
+                            consolidation(deadline, operation)
+                        except BaseException as error:
+                            operation["reason"] = str(error)
+                            raise
+                        operation["status"] = "success"
                     self.model.eval()
                     report["status"] = "completed"
                 except BaseException as error:
