@@ -188,6 +188,25 @@ def make_optimizer(parameters: Iterable[Any]) -> Tuple[Any, Any]:
     return optimizer, scheduler
 
 
+def _new_lora(model: Any, seed: int) -> Any:
+    """Attach the GPT-2 adapter used by consolidation."""
+    import torch
+    from peft import LoraConfig, TaskType, get_peft_model
+
+    devices = [model.device.index] if model.device.type == "cuda" else []
+    with torch.random.fork_rng(devices=devices):
+        torch.manual_seed(seed)
+        return get_peft_model(model, LoraConfig(
+            task_type=TaskType.CAUSAL_LM,
+            r=8,
+            lora_alpha=16,
+            target_modules=["c_attn"],
+            fan_in_fan_out=True,
+            lora_dropout=0.0,
+            bias="none",
+        ))
+
+
 def consolidate_model(
     model: Any,
     tokenizer: Any,
@@ -204,7 +223,6 @@ def consolidate_model(
 ) -> Tuple[Any, str]:
     """Train a disposable model and save it only after validation."""
     import torch
-    from peft import LoraConfig, TaskType, get_peft_model
 
     if not isinstance(steps, int) or not 1 <= steps <= 100:
         raise ValueError("A deep sleep must use 1 to 100 training steps")
@@ -222,18 +240,7 @@ def consolidate_model(
         with candidate.disable_adapter():
             base_probe = general_language_loss(candidate, tokenizer)
     else:
-        devices = [model.device.index] if model.device.type == "cuda" else []
-        with torch.random.fork_rng(devices=devices):
-            torch.manual_seed(seed)
-            candidate = get_peft_model(candidate, LoraConfig(
-                task_type=TaskType.CAUSAL_LM,
-                r=8,
-                lora_alpha=16,
-                target_modules=["c_attn"],
-                fan_in_fan_out=True,
-                lora_dropout=0.0,
-                bias="none",
-            ))
+        candidate = _new_lora(candidate, seed)
     probe_limit = min(base_probe, before_probe) + log1p(0.05)
     trainable = []
     for name, param in candidate.named_parameters():
