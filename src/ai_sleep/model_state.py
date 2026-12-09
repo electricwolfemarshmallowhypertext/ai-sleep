@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 
 
@@ -33,6 +33,27 @@ class StateSnapshot:
     metrics: Dict[str, float]
     parameters_hash: str
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ModelCheckpoint:
+    path: Path
+    sha256: str
+    model_revision: Optional[str]
+
+
+@dataclass
+class SessionCache:
+    token_ids: Tuple[int, ...]
+    last_access: float
+    model_revision: Optional[str]
+    active: bool
+    past_key_values: Any
+    tensor_bytes: int
+
+    def release_tensors(self) -> None:
+        self.past_key_values = None
+        self.tensor_bytes = 0
 
 
 class LMModelState:
@@ -83,6 +104,10 @@ class LMModelState:
 
         # Core state components
         self.kv_cache: Dict[str, Any] = {}
+        self.session_caches: Dict[str, SessionCache] = {}
+        self.validated_checkpoint: Optional[ModelCheckpoint] = None
+        self.maintenance_history: List[Dict[str, Any]] = []
+        self.recovery_required = False
         self.attention_heads: Dict[str, Dict[str, Any]] = {}
         self.layer_norms: Dict[str, Dict[str, float]] = {}
         self.gradients: Dict[str, np.ndarray] = {}
@@ -171,6 +196,44 @@ class LMModelState:
         else:
             for layer_id in layer_ids:
                 self.kv_cache.pop(layer_id, None)
+
+    @property
+    def session_cache_bytes(self) -> int:
+        return sum(cache.tensor_bytes for cache in self.session_caches.values())
+
+    def invalidate_session_caches(self) -> None:
+        for cache in self.session_caches.values():
+            cache.release_tensors()
+
+    def evict_session_caches(self, retention_ratio: float) -> Dict[str, Any]:
+        if not 0 <= retention_ratio <= 1:
+            raise ValueError("KV cache retention must be between 0 and 1")
+
+        before = self.session_cache_bytes
+        target = int(before * retention_ratio)
+        remaining = before
+        evicted = []
+        inactive = sorted(
+            (
+                (session_id, cache)
+                for session_id, cache in self.session_caches.items()
+                if cache.tensor_bytes and not cache.active
+            ),
+            key=lambda item: item[1].last_access,
+        )
+        for session_id, cache in inactive:
+            if remaining <= target:
+                break
+            remaining -= cache.tensor_bytes
+            cache.release_tensors()
+            evicted.append(session_id)
+        return {
+            "bytes_before": before,
+            "bytes_after": remaining,
+            "target_bytes": target,
+            "target_met": remaining <= target,
+            "evicted_sessions": evicted,
+        }
 
     def prune_attention_heads(self, layer_id: str, head_ids: List[int]) -> None:
         """
@@ -379,6 +442,7 @@ class LMModelState:
             "current_mode": self.current_mode.value,
             "sleep_cycle_count": self.sleep_cycle_count,
             "kv_cache_entries": len(self.kv_cache),
+            "session_cache_bytes": self.session_cache_bytes,
             "attention_heads_tracked": len(self.attention_heads),
             "layer_norms_tracked": len(self.layer_norms),
             "gradient_params": len(self.gradients),

@@ -62,7 +62,7 @@ def simulate_model_inference(controller, num_iterations=10):
 
 
 def run_real_model(model_path, offline):
-    """Exercise GPT-2 inference, telemetry, and the controller's sleep state."""
+    """Run GPT-2 and show the effect of light sleep on its session caches."""
     adapter = create_sleep_enabled_model(
         model_path,
         execution_mode="real",
@@ -72,7 +72,7 @@ def run_real_model(model_path, offline):
     adapter.enable_sleep_cycles()
 
     prompt = "The capital of France is"
-    output = adapter.infer(prompt)
+    output = adapter.infer(prompt, session_id="older")
     token = output.logits[0, -1].argmax().item()
     print(f"Next token: {adapter.tokenizer.decode([token])!r}")
     print(f"Logits shape: {tuple(output.logits.shape)}")
@@ -80,11 +80,21 @@ def run_real_model(model_path, offline):
         if samples:
             print(f"{metric}: {samples[-1]:.6g}")
 
+    adapter.infer(prompt, session_id="newer")
+    controller = adapter.controller
+    controller.register_callback(
+        "on_sleep_start", lambda mode, trigger: print(f"Controller mode: {mode.value}")
+    )
     adapter.initiate_light_sleep()
-    print(f"Controller mode: {adapter.get_model_status()['current_mode']}")
-    adapter.wake_model()
-    print(f"Controller mode: {adapter.get_model_status()['current_mode']}")
-    adapter.infer(prompt)
+    status = adapter.get_model_status()
+    operation = next(
+        item
+        for item in status["sleep_statistics"]["last_maintenance"]["operations"]
+        if item["name"] == "kv_cache_management"
+    )
+    print(f"Cache bytes: {operation['bytes_before']} -> {operation['bytes_after']}")
+    print(f"Controller mode: {status['current_mode']}")
+    adapter.infer(" Paris", session_id="older", continuation=True)
 
 
 def run_mock_model():

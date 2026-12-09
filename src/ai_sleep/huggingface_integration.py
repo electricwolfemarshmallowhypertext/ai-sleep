@@ -7,11 +7,26 @@ from time import perf_counter
 from typing import Any, Dict, Optional
 
 from .sleep_controller import AISleepController, OptimizationStrategy, SleepTrigger
-from .model_state import SleepMode
+from .model_state import SessionCache, SleepMode
 
 
 GPT2_MODEL_ID = "openai-community/gpt2"
 GPT2_MODEL_REVISION = "607a30d783dfa663caf39e06633721c8d4cfcd7e"
+
+
+def _cache_tensor_bytes(cache: Any) -> int:
+    """Count the key and value tensors from current and legacy Transformers caches."""
+    layers = getattr(cache, "layers", None)
+    pairs = (
+        ((layer.keys, layer.values) for layer in layers) if layers is not None else cache
+    )
+    return sum(
+        tensor.numel() * tensor.element_size()
+        for pair in pairs
+        for tensor in pair
+        if tensor is not None
+    )
+
 
 
 class HuggingFaceModelAdapter:
@@ -77,9 +92,10 @@ class HuggingFaceModelAdapter:
             warnings.warn("Sleep cycles not enabled. Call enable_sleep_cycles() first.")
             return False
 
-        self.controller.configure_light_sleep(duration=duration)
+        if self.execution_mode == "mock":
+            self.controller.configure_light_sleep(duration=duration)
         return self.controller.initiate_sleep(
-            trigger=SleepTrigger.MANUAL, mode=SleepMode.LIGHT_SLEEP
+            trigger=SleepTrigger.MANUAL, mode=SleepMode.LIGHT_SLEEP, duration=duration
         )
 
     def initiate_deep_sleep(self, duration: int = 1800) -> bool:
@@ -96,9 +112,10 @@ class HuggingFaceModelAdapter:
             warnings.warn("Sleep cycles not enabled. Call enable_sleep_cycles() first.")
             return False
 
-        self.controller.configure_deep_sleep(duration=duration)
+        if self.execution_mode == "mock":
+            self.controller.configure_deep_sleep(duration=duration)
         return self.controller.initiate_sleep(
-            trigger=SleepTrigger.MANUAL, mode=SleepMode.DEEP_SLEEP
+            trigger=SleepTrigger.MANUAL, mode=SleepMode.DEEP_SLEEP, duration=duration
         )
 
     def wake_model(self) -> bool:
@@ -110,26 +127,72 @@ class HuggingFaceModelAdapter:
         """
         return self.controller.wake_up()
 
-    def infer(self, text: str) -> Any:
-        """Run a causal forward pass and return logits, loss, and the KV cache."""
+    def infer(
+        self,
+        text: str,
+        *,
+        session_id: Optional[str] = None,
+        continuation: bool = False,
+        active: Optional[bool] = None,
+    ) -> Any:
+        """Run a prompt or append text to a named session.
+
+        Named session caches stay owned by the controller. Continuations append
+        independently tokenized text, including any leading whitespace the caller
+        supplies. Set active=True to protect a session between requests and
+        active=False on a later request to allow eviction again.
+        """
         if self.execution_mode != "real":
             raise RuntimeError("Inference requires real execution mode")
-        if self.controller.model_state.current_mode != SleepMode.AWAKE:
-            raise RuntimeError("Inference requires an awake model")
+        if session_id is None and (continuation or active is not None):
+            raise ValueError("Continuation and activity require a session ID")
+        with self.controller.inference_access():
+            return self._infer(text, session_id, continuation, active)
 
+    def _infer(
+        self,
+        text: str,
+        session_id: Optional[str],
+        continuation: bool,
+        active: Optional[bool],
+    ) -> Any:
         import torch
+
+        state = self.controller.model_state
+        previous = state.session_caches.get(session_id)
+        if continuation and previous is None:
+            raise ValueError(f"Unknown session {session_id!r}")
 
         device = self.model.device
         inputs = self.tokenizer(text, return_tensors="pt").to(device)
         input_tokens = inputs["input_ids"].shape[-1]
         if input_tokens == 0:
             raise ValueError("Inference requires at least one input token")
-        labels = inputs["input_ids"] if input_tokens > 1 else None
+        labels = inputs["input_ids"] if not continuation and input_tokens > 1 else None
+        prefix = previous.token_ids if continuation else ()
+        token_ids = (
+            prefix + tuple(inputs["input_ids"][0].tolist())
+            if session_id is not None
+            else ()
+        )
 
         with torch.inference_mode():
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             started = perf_counter()
+            if continuation:
+                past = previous.past_key_values
+                # Transformers may mutate a borrowed cache before the forward fails.
+                previous.release_tensors()
+                if past is None:
+                    prefix_ids = torch.tensor([prefix], dtype=torch.long, device=device)
+                    past = self.model(
+                        input_ids=prefix_ids, use_cache=True, return_dict=True
+                    ).past_key_values
+                inputs["past_key_values"] = past
+                inputs["attention_mask"] = inputs["attention_mask"].new_ones(
+                    (1, len(token_ids))
+                )
             outputs = self.model(
                 **inputs, labels=labels, use_cache=True, return_dict=True
             )
@@ -137,6 +200,21 @@ class HuggingFaceModelAdapter:
                 torch.cuda.synchronize(device)
             inference_time = perf_counter() - started
 
+        if session_id is not None:
+            past = outputs.past_key_values
+            if past is None:
+                raise RuntimeError("The model did not return a session KV cache")
+            if active is None:
+                active = previous.active if previous is not None else False
+            state.session_caches[session_id] = SessionCache(
+                token_ids=token_ids,
+                last_access=perf_counter(),
+                model_revision=state.model_revision,
+                active=active,
+                past_key_values=past,
+                tensor_bytes=_cache_tensor_bytes(past),
+            )
+            outputs["past_key_values"] = None
         if self.controller.performance_monitor is not None:
             self.track_inference_metrics(
                 perplexity=(

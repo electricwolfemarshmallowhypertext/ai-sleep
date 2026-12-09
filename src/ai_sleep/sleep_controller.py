@@ -5,12 +5,24 @@ This module provides the main controller for managing sleep cycles, coordinating
 light and deep sleep modes, and applying optimization strategies to language models.
 """
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from enum import Enum
+from math import log1p
+from pathlib import Path
+from threading import Lock, RLock
+from time import perf_counter
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 
-from .model_state import LMModelState, SleepMode
+from .evaluation import (
+    evaluate_probe,
+    load_checkpoint,
+    require_finite_tensors,
+    verify_probe_restored,
+    write_checkpoint,
+)
+from .model_state import LMModelState, ModelCheckpoint, SleepMode
 from .performance_monitor import LMPerformanceMonitor, PerformanceAlert
 
 
@@ -96,6 +108,11 @@ class AISleepController:
         self.model_state = LMModelState(model_id=model_id, model_revision=model_revision)
         self.enable_monitoring = enable_monitoring
         self.auto_adapt = auto_adapt
+        self._model_lock = RLock()
+        self._maintenance_lock = Lock()
+        self._active_inference = False
+        self._parameter_versions = None
+        self._validated_probe: Optional[Tuple[float, Any]] = None
 
         # Performance monitoring
         if enable_monitoring:
@@ -227,7 +244,11 @@ class AISleepController:
             self.sleep_callbacks[event].append(callback)
 
     def initiate_sleep(
-        self, trigger: SleepTrigger, mode: Optional[SleepMode] = None
+        self,
+        trigger: SleepTrigger,
+        mode: Optional[SleepMode] = None,
+        *,
+        duration: Optional[float] = None,
     ) -> bool:
         """
         Initiate a sleep cycle.
@@ -235,6 +256,7 @@ class AISleepController:
         Args:
             trigger: Reason for initiating sleep
             mode: Specific sleep mode (auto-determined if None)
+            duration: Real maintenance budget in seconds
 
         Returns:
             True if sleep was initiated successfully
@@ -242,6 +264,8 @@ class AISleepController:
         # Determine sleep mode if not specified
         if mode is None:
             mode = self._determine_sleep_mode(trigger)
+        if self.execution_mode == "real":
+            return self._run_real_sleep(trigger, mode, duration=duration)
 
         # Transition to transitioning state
         try:
@@ -257,16 +281,204 @@ class AISleepController:
         self.model_state.transition_to(mode)
         self.last_sleep_time = datetime.now()
 
-        # Real maintenance will be added separately from the inference lifecycle.
-        if self.execution_mode == "mock":
-            if mode == SleepMode.LIGHT_SLEEP:
-                self._execute_light_sleep()
-            elif mode == SleepMode.DEEP_SLEEP:
-                self._execute_deep_sleep()
+        if mode == SleepMode.LIGHT_SLEEP:
+            self._execute_light_sleep()
+        elif mode == SleepMode.DEEP_SLEEP:
+            self._execute_deep_sleep()
 
         self.total_sleep_cycles += 1
 
         return True
+
+    @contextmanager
+    def inference_access(self):
+        """Reserve access to the model for one inference request."""
+        busy_message = "Inference requires an awake model without pending maintenance"
+        if self._maintenance_lock.locked():
+            raise RuntimeError(busy_message)
+        with self._model_lock:
+            if self.model_state.recovery_required:
+                raise RuntimeError("Inference blocked because checkpoint recovery failed")
+            if (
+                self._maintenance_lock.locked()
+                or self._active_inference
+                or self.model_state.current_mode != SleepMode.AWAKE
+            ):
+                raise RuntimeError(busy_message)
+            self._active_inference = True
+            try:
+                self._invalidate_stale_caches()
+                yield
+            finally:
+                self._active_inference = False
+
+    def _invalidate_stale_caches(self) -> None:
+        versions = tuple(
+            (id(param), param._version, param.data_ptr(), param.device, param.dtype)
+            for param in self.model.parameters()
+        )
+        if versions != self._parameter_versions:
+            self.model_state.invalidate_session_caches()
+            self._parameter_versions = versions
+
+    def save_checkpoint(self, path: Union[str, Path]) -> ModelCheckpoint:
+        """Save the current validated model as the rollback point."""
+        if self.execution_mode != "real":
+            raise RuntimeError("Checkpoints require real execution mode")
+        with self.inference_access():
+            self.model.eval()
+            require_finite_tensors(self.model.state_dict())
+            probe = evaluate_probe(self.model, self.tokenizer)
+            checkpoint = write_checkpoint(
+                self.model, Path(path), self.model_state.model_revision
+            )
+            self.model_state.validated_checkpoint = checkpoint
+            self._validated_probe = probe
+            return checkpoint
+
+    def apply_checkpoint(self, path: Union[str, Path], *, sha256: str) -> bool:
+        """Try a candidate during deep sleep and restore the saved model on rejection."""
+        if self.execution_mode != "real":
+            raise RuntimeError("Checkpoints require real execution mode")
+        digest = sha256.lower()
+        candidate = ModelCheckpoint(Path(path).resolve(), digest, f"sha256:{digest}")
+        return self._run_real_sleep(SleepTrigger.MANUAL, SleepMode.DEEP_SLEEP, candidate)
+
+    def _run_real_sleep(
+        self,
+        trigger: SleepTrigger,
+        mode: SleepMode,
+        candidate: Optional[ModelCheckpoint] = None,
+        *,
+        duration: Optional[float] = None,
+    ) -> bool:
+        if mode not in (SleepMode.LIGHT_SLEEP, SleepMode.DEEP_SLEEP):
+            raise ValueError("Maintenance requires a light or deep sleep mode")
+        if not self._maintenance_lock.acquire(blocking=False):
+            return False
+        try:
+            with self._model_lock:
+                state = self.model_state
+                if state.recovery_required:
+                    raise RuntimeError("Maintenance blocked because checkpoint recovery failed")
+                if self._active_inference or state.current_mode != SleepMode.AWAKE:
+                    return False
+                self._invalidate_stale_caches()
+                config = (
+                    self.light_sleep_config
+                    if mode == SleepMode.LIGHT_SLEEP
+                    else self.deep_sleep_config
+                )
+                started = perf_counter()
+                deadline = started + (config["duration"] if duration is None else duration)
+                operations: List[Dict[str, Any]] = []
+                report: Dict[str, Any] = {
+                    "mode": mode.value,
+                    "trigger": trigger.value,
+                    "model_revision_before": state.model_revision,
+                    "status": "failed",
+                    "operations": operations,
+                }
+                state.transition_to(SleepMode.TRANSITIONING)
+                state.transition_to(mode)
+                self.last_sleep_time = datetime.now()
+                self.total_sleep_cycles += 1
+                try:
+                    for callback in self.sleep_callbacks["on_sleep_start"]:
+                        callback(mode, trigger)
+                    for strategy in config["strategies"]:
+                        operation = {"name": strategy.value, "status": "skipped"}
+                        operations.append(operation)
+                        if (
+                            mode != SleepMode.LIGHT_SLEEP
+                            or strategy != OptimizationStrategy.KV_CACHE_MANAGEMENT
+                        ):
+                            operation["reason"] = "Strategy unavailable in this real sleep mode"
+                        elif perf_counter() >= deadline:
+                            operation["reason"] = "Maintenance budget exhausted"
+                        else:
+                            self._evict_real_cache(config["kv_cache_retention"], operation)
+                    if candidate is not None:
+                        operation = {"name": "checkpoint", "status": "failed"}
+                        operations.append(operation)
+                        self._apply_real_checkpoint(candidate, deadline, operation)
+                    self.model.eval()
+                    report["status"] = "completed"
+                except BaseException as error:
+                    report["reason"] = str(error)
+                    raise
+                finally:
+                    report["model_revision_after"] = state.model_revision
+                    report["elapsed_seconds"] = perf_counter() - started
+                    state.maintenance_history.append(report)
+                    if not state.recovery_required:
+                        self._finish_sleep()
+                return True
+        finally:
+            self._maintenance_lock.release()
+
+    def _evict_real_cache(self, retention: float, report: Dict[str, Any]) -> None:
+        try:
+            result = self.model_state.evict_session_caches(retention)
+        except BaseException as error:
+            report.update(status="failed", reason=str(error))
+            raise
+        report.update(result)
+        if result["evicted_sessions"]:
+            report["status"] = "success"
+            for callback in self.sleep_callbacks["on_optimization_complete"]:
+                callback(OptimizationStrategy.KV_CACHE_MANAGEMENT)
+        elif result["target_met"]:
+            report["reason"] = "Cache target already met"
+        else:
+            report["reason"] = "All remaining caches are active"
+
+    def _apply_real_checkpoint(
+        self, candidate: ModelCheckpoint, deadline: float, report: Dict[str, Any]
+    ) -> None:
+        state = self.model_state
+        checkpoint = state.validated_checkpoint
+        probe = self._validated_probe
+        if checkpoint is None or probe is None:
+            report["reason"] = "Save a validated checkpoint before applying a candidate"
+            raise RuntimeError(report["reason"])
+
+        report["baseline_loss"] = probe[0]
+        try:
+            if perf_counter() >= deadline:
+                raise TimeoutError("Maintenance budget exhausted")
+            load_checkpoint(self.model, candidate)
+            self.model.eval()
+            candidate_probe = evaluate_probe(self.model, self.tokenizer)
+            report["candidate_loss"] = candidate_probe[0]
+            if candidate_probe[0] > probe[0] + log1p(0.05):
+                raise ValueError("Candidate perplexity regressed by more than 5% on the fixed probe")
+            if perf_counter() >= deadline:
+                raise TimeoutError("Candidate validation exceeded the maintenance budget")
+        except BaseException as error:
+            report["reason"] = str(error)
+            try:
+                load_checkpoint(self.model, checkpoint)
+                self.model.eval()
+                verify_probe_restored(probe, evaluate_probe(self.model, self.tokenizer))
+                state.model_revision = checkpoint.model_revision
+                report["rollback"] = "restored"
+            except BaseException as recovery_error:
+                state.recovery_required = True
+                report["rollback"] = "failed"
+                report["recovery_error"] = str(recovery_error)
+                raise RuntimeError(
+                    "Checkpoint recovery failed. Inference is blocked."
+                ) from recovery_error
+            finally:
+                state.invalidate_session_caches()
+            raise
+
+        state.model_revision = candidate.model_revision
+        state.validated_checkpoint = candidate
+        self._validated_probe = candidate_probe
+        state.invalidate_session_caches()
+        report["status"] = "success"
 
     def wake_up(self) -> bool:
         """
@@ -275,6 +487,14 @@ class AISleepController:
         Returns:
             True if wake was successful
         """
+        if self.execution_mode == "real":
+            return (
+                self.model_state.current_mode == SleepMode.AWAKE
+                and not self.model_state.recovery_required
+            )
+        return self._finish_sleep()
+
+    def _finish_sleep(self) -> bool:
         if self.model_state.current_mode == SleepMode.AWAKE:
             return True
 
@@ -366,12 +586,7 @@ class AISleepController:
             self.performance_monitor.track_metric("gradient_norm", avg_norm)
 
     def _manage_kv_cache(self, retention_ratio: float) -> None:
-        """
-        Manage KV cache by clearing old entries.
-
-        Args:
-            retention_ratio: Ratio of cache to retain (0.0 to 1.0)
-        """
+        """Exercise eviction against the legacy mock cache."""
         cache_size = len(self.model_state.kv_cache)
 
         if cache_size == 0:
@@ -581,6 +796,13 @@ class AISleepController:
             ),
             "learning_rate": self.learning_rate,
             "security_patches_applied": len(self.security_patches_applied),
+            "session_cache_bytes": self.model_state.session_cache_bytes,
+            "recovery_required": self.model_state.recovery_required,
+            "last_maintenance": (
+                self.model_state.maintenance_history[-1]
+                if self.model_state.maintenance_history
+                else None
+            ),
         }
 
     def export_state(self, filepath: str) -> None:
