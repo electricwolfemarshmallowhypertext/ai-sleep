@@ -2,7 +2,9 @@
 
 Can maintenance breaks help AI models remember what they learn? This research project uses GPT-2 to find out.
 
-The demo runs GPT-2 on your computer, measures prediction time and model memory, and shows it pause and resume. The maintenance experiments are still in development.
+The demo runs GPT-2 on your computer, measures prediction time and model memory, and shows it pause and resume.
+
+One maintenance step improved GPT-2's scores on ordinary text. In adaptive sleep, GPT-2 answered 6.27% of factual questions correctly with or without that step. [Benchmark results and reproduction steps](docs/gpt2-benchmark.md)
 
 ## Try it
 
