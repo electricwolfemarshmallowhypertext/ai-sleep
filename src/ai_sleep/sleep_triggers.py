@@ -51,6 +51,7 @@ class QueuedConsolidation:
     steps: int
     seed: int
     batch_sampler: Optional[BatchSampler] = None
+    layer_norm_batches: Optional[Sequence[dict]] = None
 
 
 class MeasuredSleep:
@@ -128,6 +129,7 @@ class MeasuredSleep:
         steps: int = 100,
         seed: int = 42,
         batch_sampler: Optional[BatchSampler] = None,
+        layer_norm_batches: Optional[Sequence[dict]] = None,
     ) -> None:
         """Stage the complete set of approved new examples for one deep cycle."""
         if not isinstance(steps, int) or not 1 <= steps <= 100:
@@ -138,7 +140,7 @@ class MeasuredSleep:
         rows, probes = tuple(observations), tuple(validation)
         with self._gate:
             validate_observations(rows, self.controller.replay_observations, probes)
-            self._training = QueuedConsolidation(rows, probes, checkpoint, steps, seed, batch_sampler)
+            self._training = QueuedConsolidation(rows, probes, checkpoint, steps, seed, batch_sampler, layer_norm_batches)
             self._training_failed = False
 
     def poll(self, *, force_probe: bool = False) -> Optional[SleepTrigger]:
@@ -287,6 +289,7 @@ class MeasuredSleep:
                     training.observations, training.validation, checkpoint_dir=training.checkpoint_dir,
                     steps=training.steps, seed=training.seed, trigger=trigger,
                     measurements=measurements, batch_sampler=training.batch_sampler,
+                    layer_norm_batches=training.layer_norm_batches,
                 )
             else:
                 started = controller._run_real_sleep(

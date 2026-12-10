@@ -11,7 +11,8 @@ from tempfile import TemporaryDirectory
 from time import perf_counter, sleep
 from typing import Any, Callable, Iterable, Optional, Sequence, Tuple
 
-from .evaluation import answer_loss, general_language_loss, question_prompt
+from .evaluation import answer_loss, general_language_loss, question_prompt, require_finite_tensors
+from .maintenance import layer_norm_parameters, recalibrate_layer_norms
 
 
 # The sampler returns indexes into the concatenated new and replay pools.
@@ -83,7 +84,7 @@ def _batch(rows: Sequence[Tuple[list, list]], model: Any, pad_id: int) -> dict:
     }
 
 
-def _base_hash(model: Any) -> str:
+def _base_hash(model: Any, overrides: Optional[dict] = None) -> str:
     import torch
 
     digest = hashlib.sha256()
@@ -91,6 +92,8 @@ def _base_hash(model: Any) -> str:
     for name, param in base.named_parameters():
         if ".lora_" not in name:
             canonical = name.replace(".base_layer.", ".")
+            if overrides is not None:
+                param = overrides.get(canonical, param)
             digest.update(f"{canonical}:{param.dtype}:{tuple(param.shape)}\n".encode())
             octets = param.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
             digest.update(memoryview(octets.numpy()))
@@ -112,6 +115,8 @@ def _save_adapter(
     base_hash: str,
     examples: Iterable[Observation],
     deadline: float,
+    *,
+    save_layer_norm: bool = False,
 ) -> str:
     if path.exists():
         raise FileExistsError(f"Adapter checkpoint already exists: {path}")
@@ -127,6 +132,14 @@ def _save_adapter(
             "config_sha256": _file_hash(staged / "adapter_config.json"),
             "observations": [asdict(example) for example in examples],
         }
+        if save_layer_norm:
+            from safetensors.torch import save_file
+
+            norm_path = staged / "layer_norm.safetensors"
+            save_file({name: param.detach().cpu().contiguous()
+                       for name, param in layer_norm_parameters(candidate).items()}, str(norm_path))
+            manifest["layer_norm_sha256"] = _file_hash(norm_path)
+            manifest["recalibrated_base_sha256"] = _base_hash(candidate)
         (staged / "consolidation.json").write_text(
             json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
         )
@@ -149,13 +162,42 @@ def _save_adapter(
                 sleep(delay)
             else:
                 break
+    if save_layer_norm:
+        candidate._sleep_checkpoint_base_hash = base_hash
+    return _adapter_revision(manifest)
+
+
+def _adapter_revision(manifest: dict) -> str:
+    weights = manifest["adapter_sha256"]
+    if "layer_norm_sha256" in manifest:
+        weights = hashlib.sha256(f"{weights}:{manifest['layer_norm_sha256']}".encode()).hexdigest()
     return f"sha256:{weights}"
+
+
+def _load_layer_norm(model: Any, path: Path, manifest: dict) -> dict:
+    from safetensors.torch import load
+
+    expected = layer_norm_parameters(model)
+    payload = (path / "layer_norm.safetensors").read_bytes()
+    if hashlib.sha256(payload).hexdigest() != manifest["layer_norm_sha256"]:
+        raise ValueError("LayerNorm checkpoint checksum mismatch")
+    tensors = load(payload)
+    if tensors.keys() != expected.keys() or any(
+        tensor.shape != expected[name].shape or tensor.dtype != expected[name].dtype
+        for name, tensor in tensors.items()
+    ):
+        raise ValueError("LayerNorm checkpoint names, shapes, or dtypes do not match the model")
+    require_finite_tensors(tensors)
+    if _base_hash(model, tensors) != manifest["recalibrated_base_sha256"]:
+        raise ValueError("Recalibrated base model checksum mismatch")
+    return tensors
 
 
 def load_adapter(
     model: Any, path: Path, base_revision: Optional[str]
 ) -> Tuple[Any, str, Tuple[Observation, ...]]:
     """Load only a verified local adapter onto the exact frozen base."""
+    import torch
     from peft import PeftModel
 
     manifest_path = path / "consolidation.json"
@@ -170,6 +212,7 @@ def load_adapter(
         or _file_hash(path / "adapter_config.json") != manifest["config_sha256"]
     ):
         raise ValueError("Adapter checkpoint checksum mismatch")
+    norms = _load_layer_norm(model, path, manifest) if "layer_norm_sha256" in manifest else {}
     observations = tuple(Observation(**item) for item in manifest["observations"])
     adapter = PeftModel.from_pretrained(
         model, str(path.resolve()), is_trainable=False, local_files_only=True
@@ -179,7 +222,12 @@ def load_adapter(
         or _file_hash(path / "adapter_config.json") != manifest["config_sha256"]
     ):
         raise ValueError("Adapter checkpoint changed while loading")
-    return adapter.eval(), f"sha256:{weights}", observations
+    if norms:
+        with torch.no_grad():
+            for name, param in layer_norm_parameters(adapter).items():
+                param.copy_(norms[name])
+        adapter._sleep_checkpoint_base_hash = manifest["base_sha256"]
+    return adapter.eval(), _adapter_revision(manifest), observations
 
 
 def make_optimizer(parameters: Iterable[Any]) -> Tuple[Any, Any]:
@@ -225,6 +273,7 @@ def consolidate_model(
     deadline: float,
     report: dict,
     batch_sampler: Optional[BatchSampler] = None,
+    layer_norm_batches: Optional[Sequence[dict]] = None,
 ) -> Tuple[Any, str]:
     """Train a disposable model and save it only after validation."""
     import torch
@@ -238,6 +287,9 @@ def consolidate_model(
         raise TimeoutError("Consolidation budget exhausted")
 
     original_base = _base_hash(model)
+    checkpoint_base = getattr(model, "_sleep_checkpoint_base_hash", None)
+    if layer_norm_batches is not None:
+        report["layer_norm"] = {"status": "skipped", "reason": "LoRA candidate must pass first"}
     before_probe = general_language_loss(model, tokenizer)
     candidate = deepcopy(model)
     base_probe = before_probe
@@ -361,10 +413,25 @@ def consolidate_model(
     if _base_hash(candidate) != original_base:
         raise ValueError("Frozen base weights changed during consolidation")
     report["base_sha256"] = original_base
+    if layer_norm_batches is not None:
+        recalibrated, details = recalibrate_layer_norms(candidate, layer_norm_batches, deadline=deadline)
+        calibrated_probe = general_language_loss(recalibrated, tokenizer)
+        calibrated_loss = evaluate_dev(recalibrated)
+        accepted = calibrated_probe < best_probe and calibrated_loss <= best_loss + log1p(0.05)
+        report["layer_norm"] = {
+            "status": "success" if accepted else "rejected",
+            "probe_loss_before": best_probe, "probe_loss_after": calibrated_probe,
+            "validation_loss_before": best_loss, "validation_loss_after": calibrated_loss,
+            **details,
+        }
+        if accepted:
+            candidate = recalibrated
+            checkpoint_base = checkpoint_base or original_base
     if perf_counter() >= deadline:
         raise TimeoutError("Consolidation validation exceeded its budget")
     revision = _save_adapter(
-        candidate, path, base_revision, original_base, (*replay, *new), deadline
+        candidate, path, base_revision, checkpoint_base or original_base,
+        (*replay, *new), deadline, save_layer_norm=checkpoint_base is not None,
     )
     report["adapter_checkpoint"] = str(path)
     return candidate, revision

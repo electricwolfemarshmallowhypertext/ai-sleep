@@ -369,6 +369,7 @@ class AISleepController:
         trigger: SleepTrigger = SleepTrigger.MANUAL,
         measurements: Optional[Dict[str, Any]] = None,
         batch_sampler: Optional[BatchSampler] = None,
+        layer_norm_batches: Optional[Sequence[dict]] = None,
     ) -> bool:
         """Train and validate a local LoRA candidate during exclusive deep sleep."""
         if self.execution_mode != "real":
@@ -382,7 +383,7 @@ class AISleepController:
             candidate, revision = consolidate_model(
                 self.model, self.tokenizer, approved, replay, held_out, path,
                 self.base_model_revision, steps=steps, seed=seed, deadline=deadline,
-                report=report, batch_sampler=batch_sampler,
+                report=report, batch_sampler=batch_sampler, layer_norm_batches=layer_norm_batches,
             )
             self.model = candidate
             self.adapter_checkpoint = path

@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from copy import deepcopy
 from math import isfinite
+from time import perf_counter
 
 from .evaluation import answer_loss
 
@@ -82,17 +83,28 @@ def prune_attention_head(model, layer, head):
     return new.eval()
 
 
-def recalibrate_layer_norms(model, batches, *, steps=20):
+def layer_norm_parameters(model):
+    """Get canonical affine parameter names from base GPT-2 or a PEFT wrapper."""
+    from torch.nn import LayerNorm
+
+    base = model.get_base_model() if hasattr(model, "peft_config") else model
+    parameters = {}
+    for name, module in base.named_modules():
+        if isinstance(module, LayerNorm):
+            parameters.update({f"{name}.{key}": value
+                               for key, value in module.named_parameters(recurse=False)})
+    return parameters
+
+
+def recalibrate_layer_norms(model, batches, *, steps=20, deadline=float("inf")):
     """Train only LayerNorm affine parameters on an isolated candidate."""
     import torch
 
     if not batches or not 1 <= steps <= 20:
         raise ValueError("LayerNorm recalibration requires batches and 1 to 20 steps")
     candidate = deepcopy(model).requires_grad_(False).eval()
-    for module in candidate.modules():
-        if isinstance(module, torch.nn.LayerNorm):
-            for param in module.parameters(recurse=False):
-                param.requires_grad_(True)
+    for param in layer_norm_parameters(candidate).values():
+        param.requires_grad_(True)
     trainable = {
         name: param for name, param in candidate.named_parameters() if param.requires_grad
     }
@@ -101,6 +113,8 @@ def recalibrate_layer_norms(model, batches, *, steps=20):
     optimizer = torch.optim.AdamW(trainable.values(), lr=0.00001, weight_decay=0)
     log = []
     for step in range(steps):
+        if perf_counter() >= deadline:
+            raise TimeoutError("LayerNorm recalibration exceeded its budget")
         batch = batches[step % len(batches)]
         optimizer.zero_grad(set_to_none=True)
         loss = candidate(**batch, use_cache=False).loss
@@ -118,6 +132,7 @@ def recalibrate_layer_norms(model, batches, *, steps=20):
             "forward_positions": batch["input_ids"].numel(),
         })
 
+    optimizer.zero_grad(set_to_none=True)
     baseline = dict(model.named_parameters())
     changes = {}
     with torch.no_grad():

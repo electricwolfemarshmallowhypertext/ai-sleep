@@ -29,6 +29,7 @@ ARMS = {
     "A": "static",
     "B": "continuous",
     "C": "fixed_sleep",
+    "D": "adaptive_consolidation_and_layernorm",
     "E": "adaptive_consolidation",
 }
 WAVES = 10
@@ -38,6 +39,7 @@ STEPS_PER_CYCLE = 30
 FIXED_TICKS = tuple(range(3, 22, 2))
 ADAPTIVE_TICKS = tuple(range(2, 21, 2))
 MATCH_TOLERANCE = 0.01
+PHASE7_WORK_BUDGET = 180_000
 TRAIN = (
     "What color is assigned to the fictional station {name}?",
     "Which color appears on the sign at station {name}?",
@@ -229,13 +231,13 @@ class CoverageSampler:
         return [index for index, _ in batch]
 
 
-def attempt_update(adapter, arm, clock, rows, validation, checkpoint, seed, steps, sampler):
+def attempt_update(adapter, arm, clock, rows, validation, checkpoint, seed, steps, sampler, norm_batches):
     controller = adapter.controller
     history = controller.model_state.maintenance_history
-    if arm == "E":
+    if arm in ("D", "E"):
         controller.measured_sleep.stage_consolidation(
             rows, validation, checkpoint_dir=checkpoint, steps=steps, seed=seed,
-            batch_sampler=sampler,
+            batch_sampler=sampler, layer_norm_batches=norm_batches,
         )
         trigger = adapter.poll_sleep_triggers(force_probe=True)
         if trigger is None:
@@ -250,7 +252,7 @@ def attempt_update(adapter, arm, clock, rows, validation, checkpoint, seed, step
             controller.consolidate(
                 rows, validation, checkpoint_dir=checkpoint, steps=steps, seed=seed,
                 trigger=SleepTrigger.SCHEDULED, measurements={"scheduled": {"tick": clock}},
-                batch_sampler=sampler,
+                batch_sampler=sampler, layer_norm_batches=norm_batches,
             )
         except ValueError as error:
             if "within the fixed probe limit" not in str(error):
@@ -282,7 +284,7 @@ def attempt_update(adapter, arm, clock, rows, validation, checkpoint, seed, step
         raise RuntimeError(f"Update did not spend its full budget at tick {clock}: {operation.get('reason')}")
     fields = (
         "status", "reason", "completed_steps", "selected_step", "new_examples", "replay_examples",
-        "training_tokens", "answer_tokens", "validation_loss_before", "validation_loss_after",
+        "training_tokens", "answer_tokens", "validation_loss_before", "validation_loss_after", "layer_norm",
     )
     return {field: operation[field] for field in fields if field in operation}
 
@@ -298,6 +300,30 @@ def save_json(path, content):
     temporary.replace(path)
 
 
+def match_forward_work(model, tokenizer, meter, budget):
+    """Spend unused work on frozen forwards after measuring the arm's outcomes."""
+    meter.phase = "budget_balance"
+    current = meter.snapshot()["forward_equivalent_positions"]
+    remaining = budget - current
+    if remaining < 0:
+        raise RuntimeError(f"Useful work {current} exceeds the phase's {budget}-position budget")
+    ids = tokenizer.encode(" ".join(REGRESSION), add_special_tokens=False)[:32]
+    prompt = torch.tensor([ids], device=model.device)
+    full_batches, tail = divmod(remaining, 16 * len(ids))
+    rows, residual = divmod(tail, len(ids))
+    with torch.inference_mode():
+        batch = prompt.expand(16, -1).contiguous()
+        for _ in range(full_batches):
+            model(input_ids=batch, use_cache=False, logits_to_keep=1)
+        if rows:
+            model(input_ids=batch[:rows], use_cache=False, logits_to_keep=1)
+        if residual:
+            model(input_ids=prompt[:, :residual], use_cache=False, logits_to_keep=1)
+    if meter.snapshot()["forward_equivalent_positions"] != budget:
+        raise RuntimeError("Frozen forwards did not match the declared work budget")
+    return remaining
+
+
 def run_arm(args, seed, arm, report_path, checkpoint_root):
     adapter = create_sleep_enabled_model(
         str(args.model_path), execution_mode="real", local_files_only=True,
@@ -307,7 +333,12 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
     tokenizer = adapter.tokenizer
     facts, example_length = dataset(seed, tokenizer)
     meter = WorkMeter(adapter.model.transformer)
-    if arm == "E":
+    norm_batches = None
+    if args.phase7 and arm in ("C", "D"):
+        from maintenance_audit import CALIBRATION, batches
+
+        norm_batches = batches(CALIBRATION, adapter.model, tokenizer, 4)
+    if arm in ("D", "E"):
         # One hundred factual records carry three approved formulations each.
         controller.set_trigger_threshold(SleepTrigger.KNOWLEDGE_ACCUMULATION, 300)
         controller.measured_sleep.configure(probe_interval=86400)
@@ -337,10 +368,10 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
         is_due = (
             (arm == "B" and tick <= 20)
             or (arm == "C" and tick in FIXED_TICKS)
-            or (arm == "E" and bool(backlog))
+            or (arm in ("D", "E") and bool(backlog))
         )
         meter.phase = "maintenance_evaluation"
-        if arm != "E":
+        if arm not in ("D", "E") and (arm != "A" or not args.phase7):
             require_finite_tensors(dict(adapter.model.named_parameters()))
             fixed_probe_losses(adapter.model, tokenizer)
 
@@ -354,7 +385,9 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
                 sampler = CoverageSampler(
                     rows, controller.replay_observations, retained_facts, seed, tick
                 )
-            update = attempt_update(adapter, arm, tick, rows, validation, checkpoint, seed, steps, sampler)
+            update = attempt_update(
+                adapter, arm, tick, rows, validation, checkpoint, seed, steps, sampler, norm_batches,
+            )
             if update is not None:
                 if sampler is not None:
                     update["sampled_facts_by_step"] = sampler.trace
@@ -368,7 +401,7 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
                     update["trigger"] = event["trigger"]
                     update["trigger_measurements"] = event["trigger_measurements"]
                 updates.append(update)
-        elif arm == "E":
+        elif arm in ("D", "E"):
             if adapter.poll_sleep_triggers(force_probe=True) is not None:
                 raise RuntimeError(f"Unexpected adaptive event at tick {tick}")
 
@@ -398,18 +431,29 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
     work = meter.snapshot()
     budget_steps = 0 if arm == "A" else len(FIXED_TICKS) * args.steps_per_cycle
     expected_positions = budget_steps * 4 * example_length
-    if arm == "E" and tuple(update["tick"] for update in updates) != ADAPTIVE_TICKS:
+    if arm in ("D", "E") and tuple(update["tick"] for update in updates) != ADAPTIVE_TICKS:
         raise RuntimeError("Measured knowledge events did not match the predeclared workload")
     reported_positions = sum(update["training_tokens"] for update in updates)
-    if not work["training_positions"] == reported_positions == expected_positions:
+    norm_updates = [step for update in updates for step in update.get("layer_norm", {}).get("updates", ())]
+    norm_positions = sum(step["forward_positions"] for step in norm_updates)
+    if not (work["training_positions"] - norm_positions == reported_positions == expected_positions):
         raise RuntimeError(
             f"Training did not match budget {expected_positions}: "
             f"meter={work['training_positions']}, optimizer log={reported_positions}"
         )
     if arm != "A" and (len(previously_attempted) != len(facts) or backlog):
         raise RuntimeError("The schedule did not expose all facts to its update windows")
+    if args.phase7:
+        work["budget_balance_positions"] = match_forward_work(
+            adapter.model, tokenizer, meter, PHASE7_WORK_BUDGET,
+        )
+        work["useful_forward_equivalent_positions"] = work["forward_equivalent_positions"]
+        work.update(meter.snapshot())
+        work["layer_norm_training_positions"] = norm_positions
+        work["layer_norm_training_scored_tokens"] = sum(step["scored_tokens"] for step in norm_updates)
+        work["lora_training_positions"] = reported_positions
     result = {
-        "seed": seed, "arm": arm, "policy": ARMS[arm], "model_revision": GPT2_MODEL_REVISION,
+        "seed": seed, "arm": arm, "policy": ARMS[arm], "phase7": args.phase7, "model_revision": GPT2_MODEL_REVISION,
         "sampling": args.sampling, "steps_per_cycle": args.steps_per_cycle,
         "torch": torch.__version__, "device": str(adapter.model.device), "gpu_memory_bytes": None,
         "data_sha256": sha256(json.dumps([fact.__dict__ for fact in facts], sort_keys=True).encode()).hexdigest(),
@@ -440,8 +484,9 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
     )
 
 
-def summarize(output, sleep_only=False):
-    arm_keys = tuple(arm for arm in ARMS if arm != "B" or not sleep_only)
+def summarize(output, sleep_only=False, phase7=False):
+    arm_keys = tuple(arm for arm in ARMS if (phase7 or arm != "D") and (not sleep_only or arm != "B"))
+    adaptive_key = "D" if phase7 else "E"
     results = {"protocol": {
         "facts": 1000, "waves": WAVES, "holdout_questions": 2000,
         "fixed_ticks": FIXED_TICKS, "adaptive_ticks": ADAPTIVE_TICKS,
@@ -461,7 +506,12 @@ def summarize(output, sleep_only=False):
             raise RuntimeError(f"Arms for seed {seed} did not receive the same data")
         sampling_modes.update(record.get("sampling", "random") for record in arms.values())
         cycle_steps.update(record.get("steps_per_cycle", STEPS_PER_CYCLE) for record in arms.values())
-        fixed, adaptive = arms["C"], arms["E"]
+        fixed, adaptive = arms["C"], arms[adaptive_key]
+        if phase7:
+            if {arm["work"]["forward_equivalent_positions"] for arm in arms.values()} != {PHASE7_WORK_BUDGET}:
+                raise RuntimeError(f"Seed {seed} did not match all five work budgets")
+            if len({arms[arm]["training_tokens"] for arm in ("B", "C", "D", "E")}) != 1:
+                raise RuntimeError(f"Seed {seed} did not match factual training budgets")
         if fixed["training_tokens"] != adaptive["training_tokens"]:
             raise RuntimeError(f"Training budgets differ on seed {seed}")
         fixed_cost = fixed["work"]["forward_equivalent_positions"]
@@ -491,6 +541,10 @@ def summarize(output, sleep_only=False):
                     "facts_repeated": sum(count >= 2 for count in draw_counts),
                 }
             per_arm[key]["modal_prediction_share"] = mode_count / arm["recall_total"]
+            if phase7:
+                norm_results = Counter(u["layer_norm"]["status"] for u in arm["updates"]
+                                       if "layer_norm" in u)
+                per_arm[key]["layer_norm_updates"] = dict(norm_results)
             per_arm[key]["rejected_updates"] = sum(
                 row["status"] == "failed" for row in arm["updates"]
             )
@@ -510,10 +564,12 @@ def summarize(output, sleep_only=False):
             "adaptive_over_fixed_compute": ratio, "compute_matched": matches,
             "meets_adaptive_target": qualifies,
         })
+        if phase7:
+            results["seeds"][-1]["layer_norm_effect_recall_pp"] = 100 * (adaptive["recall"] - arms["E"]["recall"])
         print(
             f"seed={seed} {'/'.join(arm_keys)}="
             + "/".join(str(arms[arm]["recall_correct"]) for arm in arm_keys)
-            + f" of 2000, E-C={gain:+.2f} pp, E/C proxy={ratio:.6f}",
+            + f" of 2000, {adaptive_key}-C={gain:+.2f} pp, {adaptive_key}/C proxy={ratio:.6f}",
             flush=True,
         )
     if len(sampling_modes) != 1:
@@ -526,6 +582,14 @@ def summarize(output, sleep_only=False):
         row["adaptive_minus_fixed_recall_pp"] for row in results["seeds"]
     )
     results["passes_expansion_gate"] = all(row["meets_adaptive_target"] for row in results["seeds"])
+    if phase7:
+        results["protocol"]["forward_equivalent_budget_per_arm"] = PHASE7_WORK_BUDGET
+        results["protocol"]["budget_balance"] = "frozen forwards after scoring; useful work reported separately"
+        results["protocol"]["recalibration_arms"] = ["C", "D"]
+        results["protocol"]["pruning"] = False
+        results["mean_layer_norm_effect_recall_pp"] = mean(
+            row["layer_norm_effect_recall_pp"] for row in results["seeds"]
+        )
     save_json(output / "summary.json", results)
 
 
@@ -533,6 +597,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--sleep-only", action="store_true", help="Run or summarize only static, fixed, and adaptive arms")
+    parser.add_argument("--phase7", action="store_true", help="Run the matched five-arm LayerNorm comparison")
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
     run.add_argument("--model-path", type=Path, required=True)
@@ -543,13 +608,17 @@ def main():
     run.add_argument("--steps-per-cycle", type=int, default=STEPS_PER_CYCLE)
     sub.add_parser("summarize")
     args = parser.parse_args()
+    if args.phase7 and args.sleep_only:
+        parser.error("--phase7 runs all five arms")
     if args.command == "summarize":
-        summarize(args.output, args.sleep_only)
+        summarize(args.output, args.sleep_only, args.phase7)
         return
     if not 1 <= args.steps_per_cycle <= 100:
         parser.error("--steps-per-cycle must be from 1 to 100")
     if not args.sleep_only and args.steps_per_cycle % 2:
         parser.error("--steps-per-cycle must be even when the continuous arm is included")
+    if args.phase7 and (args.steps_per_cycle != STEPS_PER_CYCLE or args.sampling != "coverage"):
+        parser.error("--phase7 uses 30 steps per cycle and --sampling coverage")
     if not args.model_path.is_dir():
         parser.error("--model-path must be a local GPT-2 snapshot directory")
     args.model_path = args.model_path.resolve()
@@ -559,6 +628,8 @@ def main():
     checkpoint_root = args.checkpoints.resolve() / str(args.seed)
     # Reverse the relative order of fixed/adaptive on the middle seed.
     order = ("A", "B", "E", "C") if args.seed == 43 else ("A", "B", "C", "E")
+    if args.phase7:
+        order = ("A", "B", "E", "D", "C") if args.seed == 43 else ("A", "B", "C", "D", "E")
     for arm in order:
         if arm == "B" and args.sleep_only:
             continue
@@ -569,6 +640,8 @@ def main():
             run_arm(args, args.seed, arm, report_path, checkpoint_root)
         else:
             existing = json.loads(report_path.read_text(encoding="utf-8"))
+            if existing.get("phase7", False) != args.phase7:
+                raise ValueError(f"Existing report at {report_path} uses a different protocol")
             if existing.get("sampling", "random") != args.sampling:
                 raise ValueError(f"Existing report at {report_path} uses a different sampler")
             if existing.get("steps_per_cycle", STEPS_PER_CYCLE) != args.steps_per_cycle:
