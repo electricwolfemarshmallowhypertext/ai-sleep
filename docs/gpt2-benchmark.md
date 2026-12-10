@@ -14,6 +14,14 @@ The original Phase 5 fixed and adaptive schedules used identical measured model 
 
 Adaptive averaged +0.55 percentage points. The adaptive target was a five-percentage-point advantage at matched work or at least 10% less work at matched recall. None of the three seeds met it.
 
+## What the comparison establishes
+
+The Phase 3 checkpoint trial restored 8 of 8 held-out answers for four facts. On 1,000 facts, the matched fixed schedule scored 380/6,000 (6.33%) and adaptive scored 413/6,000 (6.88%). The most-common-answer baseline was 7.00%. The four-fact trial established that recall could survive a reload. The fixed schedule had yet to demonstrate reliable learning at the full workload.
+
+An audit of the saved higher-repeat adapters found 7.08% recall on exact questions included in training and 6.99% on held-out wordings for the same facts, weighting each fact equally. Weak recall was already present on practiced questions.
+
+This benchmark establishes that the tested GPT-2 LoRA setup fell short of the adaptive target. GPT-2's capacity under other training setups and the effect of adaptive scheduling when factual learning is reliable remain open questions.
+
 ## Five-arm follow-up
 
 Each seed column shows correct answers out of 2,000 held-out questions. The perplexity column is the arithmetic mean over the three seeds, and lower is better. Useful work includes inference, evaluation, and maintenance.
