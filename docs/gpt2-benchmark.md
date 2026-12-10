@@ -34,7 +34,7 @@ A separate GPT-2 control trained on all 1,000 original facts upfront. It reached
 
 The control used PEFT LoRA on the final GPT-2 block with rank 64, alpha 128, and targets `c_attn`, `c_fc`, and `c_proj`. It used AdamW at 0.001, batches of 32, and full-vocabulary answer-token loss. A separate calibration set anchored ordinary-language predictions to the frozen model with a KL penalty weighted at 8. The language probe and a separate question wording determined checkpoint eligibility. The final held-out wordings were scored after reloading the selected adapter. The unaffected GPT-2 baseline scored 0/2,000 factual answers on each seed and had 78.3123 regression perplexity. The most-common-answer baseline was 7.00%.
 
-This control establishes that GPT-2 can learn the full task with this recipe. It supplies every fact upfront. The scheduled ten-wave comparison remains a separate experiment. [Learning-control source](../benchmarks/lora_learning_control.py) · [Language calibration passages](../benchmarks/maintenance_audit.py)
+This control establishes that GPT-2 can learn the full task with this recipe. It supplies every fact upfront. The fixed validation below tests the same recipe with scheduled arrivals. [Learning-control source](../benchmarks/lora_learning_control.py) · [Language calibration passages](../benchmarks/maintenance_audit.py)
 
 ### Reproduce the learning control
 
@@ -60,6 +60,42 @@ $total = ($records | Measure-Object -Property heldout_total -Sum).Sum
 ```
 
 The expected aggregate is 1,201/6,000. Each generated `control.json` includes the dataset fingerprint, validation history, adapter revision, and all 2,000 final predictions. The checkpoints and raw reports are generated locally under ignored paths.
+
+## Fixed ten-wave validation
+
+The anchored LoRA recipe was tested on the original arrival stream using the preset fixed ticks 3 through 21. Each seed ran 10 cycles of 100 optimizer steps. Batches used 32 new examples in the first cycle and 16 new plus 16 earlier examples in later cycles. Checkpoint selection used a separate calibration wording and a fixed language probe. The two held-out wordings were scored after all checkpoint choices were locked.
+
+The gates were at least 10 percentage points of new-fact recall above static GPT-2, at most a five-point drop on the same earlier-fact questions in any cycle, and at most a 5% rise in general-language perplexity. Static GPT-2 scored 0/2,000 on each seed.
+
+| Seed | Held-out correct | Recall gain over static | Worst earlier-fact change | Perplexity change | Passed |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 42 | 433/2,000 | +21.65 pp | −2.20 pp | +0.44% | Yes |
+| 43 | 620/2,000 | +31.00 pp | +0.00 pp | +0.72% | Yes |
+| 44 | 414/2,000 | +20.70 pp | −5.40 pp | −0.61% | No |
+
+Pooled recall was **1,467/6,000 (24.45%)**. All seeds passed the recall and perplexity gates. **Seed 44 failed the retention gate at tick 7.** Correct answers on the same 500 earlier-fact questions fell from 180 to 153, a 5.40-point drop.
+
+The selected tick-7 checkpoint lost 11 correct answers on 250 earlier-fact calibration questions, a 4.40-point drop within the limit. That checkpoint scored highest on total calibration recall among the eligible steps. The calibration wording missed the larger drop on the two held-out wordings. The saved records establish that disagreement. The fixed schedule remains short of the all-seed gate. [Fixed-schedule runner](../benchmarks/lora_fixed_schedule.py)
+
+### Reproduce the fixed schedule
+
+Use the pinned environment and model under [Reproduce locally](#reproduce-locally). Run the fixed-schedule runner with fresh output and checkpoint directories.
+
+```powershell
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+$env:HF_HUB_DISABLE_TELEMETRY = '1'
+$model = 'hf-cache/gpt2-607a30d'
+$output = 'benchmarks/results/lora-fixed-reproduction'
+$checkpoints = 'checkpoints/lora-fixed-reproduction'
+
+foreach ($seed in 42, 43, 44) {
+    py -3.12 benchmarks/lora_fixed_schedule.py --model-path $model --output $output --checkpoints $checkpoints --seed $seed --threads 6
+    if ($LASTEXITCODE -ne 0) { throw "Fixed-schedule run failed for seed $seed" }
+}
+```
+
+Each seed's JSON report contains candidate-selection checks, earlier-fact counts before and after each cycle, and the final reloaded checkpoint's predictions. The checkpoints and raw reports are generated under ignored paths.
 
 ## Five-arm follow-up
 
