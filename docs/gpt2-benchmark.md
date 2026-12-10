@@ -20,7 +20,46 @@ The Phase 3 checkpoint trial restored 8 of 8 held-out answers for four facts. On
 
 An audit of the saved higher-repeat adapters found 7.08% recall on exact questions included in training and 6.99% on held-out wordings for the same facts, weighting each fact equally. Weak recall was already present on practiced questions.
 
-This benchmark establishes that the tested GPT-2 LoRA setup fell short of the adaptive target. GPT-2's capacity under other training setups and the effect of adaptive scheduling when factual learning is reliable remain open questions.
+This benchmark establishes that the tested GPT-2 LoRA setup fell short of the adaptive target. The full-workload learning control below establishes what a stronger GPT-2 training recipe can learn. The effect of adaptive scheduling with that recipe remains an open question.
+
+## Full-workload LoRA learning control
+
+A separate GPT-2 control trained on all 1,000 original facts upfront. It reached **1,201/6,000 (20.02%)** on the original held-out questions after reloading the saved adapters. All three seeds passed the 10-point recall gain and 5% general-language perplexity checks.
+
+| Seed | Held-out correct | Recall | Selected epoch | Optimizer steps | Regression perplexity |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 42 | 336/2,000 | 16.80% | 5 | 470 | 77.9088 |
+| 43 | 464/2,000 | 23.20% | 9 | 846 | 78.7694 |
+| 44 | 401/2,000 | 20.05% | 6 | 564 | 78.3643 |
+
+The control used PEFT LoRA on the final GPT-2 block with rank 64, alpha 128, and targets `c_attn`, `c_fc`, and `c_proj`. It used AdamW at 0.001, batches of 32, and full-vocabulary answer-token loss. A separate calibration set anchored ordinary-language predictions to the frozen model with a KL penalty weighted at 8. The language probe and a separate question wording determined checkpoint eligibility. The final held-out wordings were scored after reloading the selected adapter. The unaffected GPT-2 baseline scored 0/2,000 factual answers on each seed and had 78.3123 regression perplexity. The most-common-answer baseline was 7.00%.
+
+This control establishes that GPT-2 can learn the full task with this recipe. It supplies every fact upfront. The scheduled ten-wave comparison remains a separate experiment. [Learning-control source](../benchmarks/lora_learning_control.py) · [Language calibration passages](../benchmarks/maintenance_audit.py)
+
+### Reproduce the learning control
+
+Use the pinned environment and model under [Reproduce locally](#reproduce-locally). The control code used for these measurements is at commit `7b703f8213118ff8343fa60f0fee9fb0dd191a4e`. Run from the repository root with fresh output and checkpoint directories.
+
+```powershell
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+$env:HF_HUB_DISABLE_TELEMETRY = '1'
+$model = 'hf-cache/gpt2-607a30d'
+$output = 'benchmarks/results/lora-control-reproduction'
+$checkpoints = 'checkpoints/lora-control-reproduction'
+
+$records = foreach ($seed in 42, 43, 44) {
+    py -3.12 benchmarks/lora_learning_control.py --model-path $model --output $output --checkpoints $checkpoints --seed $seed --threads 8 --anchor-language | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Learning control failed for seed $seed" }
+    Get-Content -Raw -LiteralPath "$output/$seed/control.json" | ConvertFrom-Json
+}
+$records | Select-Object seed, selected_epoch, steps, heldout_correct, heldout_total, regression_perplexity, passes_learning_control
+$correct = ($records | Measure-Object -Property heldout_correct -Sum).Sum
+$total = ($records | Measure-Object -Property heldout_total -Sum).Sum
+'{0}/{1} ({2:P2})' -f $correct, $total, ($correct / $total)
+```
+
+The expected aggregate is 1,201/6,000. Each generated `control.json` includes the dataset fingerprint, validation history, adapter revision, and all 2,000 final predictions. The checkpoints and raw reports are generated locally under ignored paths.
 
 ## Five-arm follow-up
 
