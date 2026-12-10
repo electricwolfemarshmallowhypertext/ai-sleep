@@ -1,10 +1,22 @@
 # GPT-2 sleep benchmark
 
-LayerNorm recalibration lowered perplexity on a separate language sample. With adaptive sleep, factual recall was 6.27% both with and without recalibration. Fixed sleep with the same maintenance operations scored 0.47 percentage points higher than adaptive sleep on average.
+The matched GPT-2 consolidation experiment fell short of the adaptive recall target across all three seeds. The five-arm follow-up found lower general-language perplexity with LayerNorm recalibration. Adaptive factual recall was 6.27% with and without recalibration.
 
-## Results
+## Matched consolidation comparison
 
-Each seed column shows correct answers out of 2,000 held-out questions. The perplexity column is the arithmetic mean over the three seeds, and lower is better. Useful work includes inference, evaluation, and maintenance, measured before budget balancing.
+The original Phase 5 fixed and adaptive schedules used identical measured model work within each seed. Both used consolidation alone. Recall is correct answers out of 2,000 held-out questions.
+
+| Seed | Fixed recall | Adaptive recall | Adaptive gain | Forward-equivalent positions per arm |
+| --- | ---: | ---: | ---: | ---: |
+| 42 | 135 | 131 | −0.20 pp | 127,726 |
+| 43 | 118 | 137 | +0.95 pp | 127,950 |
+| 44 | 127 | 145 | +0.90 pp | 127,754 |
+
+Adaptive averaged +0.55 percentage points. The adaptive target was a five-percentage-point advantage at matched work or at least 10% less work at matched recall. None of the three seeds met it.
+
+## Five-arm follow-up
+
+Each seed column shows correct answers out of 2,000 held-out questions. The perplexity column is the arithmetic mean over the three seeds, and lower is better. Useful work includes inference, evaluation, and maintenance.
 
 | Arm | Seed 42 | Seed 43 | Seed 44 | Pooled recall | Mean perplexity | Useful work per seed |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -16,7 +28,11 @@ Each seed column shows correct answers out of 2,000 held-out questions. The perp
 
 D used 20.3% to 30.4% more useful work than E and lowered regression perplexity by 16.9% to 22.7% across seeds. It retained 22 of 30 possible LayerNorm updates. C retained 27 of 30. The remaining cycles skipped LayerNorm after the LoRA candidate was rejected.
 
-Always guessing the most common color would score 7.00% on this dataset. The best pooled score was 6.73%. The adaptive target was a five-percentage-point advantage at matched work or at least 10% less work at matched recall. None of the three seeds met it. The evidence covers a synthetic factual task and an eight-passage general-language regression sample on GPT-2.
+C and D had the same 21,600-token LoRA budget and different realized workload costs. They were outside the 1% compute-match tolerance on every seed. Adaptive used 2.5% to 7.8% less measured work and averaged 0.47 percentage points lower recall. The 10% work-saving target at matched recall was also unmet.
+
+The archived five-arm run executed extra frozen forwards after scoring. The tables and comparisons here exclude those forwards. The current benchmark runner omits them. Archived total process times include that extra work.
+
+Always guessing the most common color would score 7.00% on this dataset. The best pooled five-arm score was 6.73%. The 10-point new recall target and the five-point maximum drop on sampled earlier facts were unmet. The GPT-2 findings cover a synthetic factual task and an eight-passage general-language regression sample. The expansion criterion remains unmet.
 
 ## Method
 
@@ -25,7 +41,7 @@ Always guessing the most common color would score 7.00% on this dataset. The bes
 - A stays static. B updates after each arrival batch. C updates at preset intervals. D and E use the same measured triggers, with a threshold of 300 approved question formulations. C and D use the same maintenance operations, and E isolates adaptive consolidation.
 - B through E each spend 300 LoRA optimizer steps and 21,600 training tokens. The coverage sampler prioritizes facts with the fewest retained draws and cycles through their training wordings. A spends zero training tokens.
 - C and D attempt 20 LayerNorm-only AdamW steps after a LoRA candidate passes validation. Calibration uses a separate language sample, a learning rate of 0.00001, and zero weight decay. A recalibration is retained when the fixed language probe loss improves and factual validation perplexity rises by at most 5%. Pruning is disabled because the saved LoRA adapter expects the original attention projection width.
-- All five arms spend exactly 180,000 forward-equivalent token positions per seed. The proxy adds padded forward positions and twice the training positions. Frozen forwards after scoring fill the unused budget and count toward that total. Elapsed time is reported separately.
+- The work proxy adds padded forward positions and twice the training positions. Per-arm reports include inference and evaluation by phase, plus separate LoRA and LayerNorm training counts in the five-arm run. Extra maintenance and rejected candidates contribute to the measured workload. Elapsed time is reported separately.
 
 The source defines the dataset generator, schedules, scoring rules, and calibration passages. [Benchmark](../benchmarks/sleep_benchmark.py) · [Calibration data](../benchmarks/maintenance_audit.py)
 
@@ -35,7 +51,7 @@ Before the benchmark, a fresh process restored 24 LoRA tensors and 50 LayerNorm 
 
 ## Reproduce locally
 
-The reported run used Windows x64, Python 3.12.10, and four PyTorch CPU threads per worker. Use benchmark code from commit `f57d8ed20672567c8ddccef259fcb18304ba0e15` or the branch containing this report. The run began from the same base GPT-2 snapshot for every arm and needs no trained checkpoint as input.
+The reported run used Windows x64, Python 3.12.10, and four PyTorch CPU threads per worker. Use the branch containing this report to run the five-arm benchmark with measured workload costs. The run began from the same base GPT-2 snapshot for every arm and needs no trained checkpoint as input.
 
 Install the versions used for the run from the repository root.
 
@@ -85,6 +101,20 @@ foreach ($seed in 42, 43, 44) {
     if ($LASTEXITCODE -ne 0) { throw "Benchmark failed for seed $seed" }
 }
 py -3.12 benchmarks/sleep_benchmark.py --output $output --phase7 summarize
+if ($LASTEXITCODE -ne 0) { throw 'Benchmark summary failed' }
+```
+
+For the original matched consolidation comparison, use the same offline environment and a fresh set of output directories.
+
+```powershell
+$output = 'benchmarks/results/phase5-reproduction'
+$checkpoints = 'checkpoints/phase5-reproduction'
+
+foreach ($seed in 42, 43, 44) {
+    py -3.12 benchmarks/sleep_benchmark.py --output $output run --model-path $model --checkpoints $checkpoints --seed $seed --threads 4 --sampling random
+    if ($LASTEXITCODE -ne 0) { throw "Benchmark failed for seed $seed" }
+}
+py -3.12 benchmarks/sleep_benchmark.py --output $output summarize
 if ($LASTEXITCODE -ne 0) { throw 'Benchmark summary failed' }
 ```
 

@@ -4,7 +4,7 @@ Can maintenance breaks help AI models remember what they learn? This research pr
 
 The demo runs GPT-2 on your computer, measures prediction time and model memory, and shows it pause and resume.
 
-One maintenance step improved GPT-2's scores on ordinary text. In adaptive sleep, GPT-2 answered 6.27% of factual questions correctly with or without that step. [Benchmark results and reproduction steps](docs/gpt2-benchmark.md)
+In the matched GPT-2 benchmark, adaptive sleep fell short of the recall target. LayerNorm improved scores on ordinary text in a separate comparison. [Benchmark results and reproduction steps](docs/gpt2-benchmark.md)
 
 ## Try it
 

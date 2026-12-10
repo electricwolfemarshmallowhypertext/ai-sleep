@@ -39,7 +39,6 @@ STEPS_PER_CYCLE = 30
 FIXED_TICKS = tuple(range(3, 22, 2))
 ADAPTIVE_TICKS = tuple(range(2, 21, 2))
 MATCH_TOLERANCE = 0.01
-PHASE7_WORK_BUDGET = 180_000
 TRAIN = (
     "What color is assigned to the fictional station {name}?",
     "Which color appears on the sign at station {name}?",
@@ -300,30 +299,6 @@ def save_json(path, content):
     temporary.replace(path)
 
 
-def match_forward_work(model, tokenizer, meter, budget):
-    """Spend unused work on frozen forwards after measuring the arm's outcomes."""
-    meter.phase = "budget_balance"
-    current = meter.snapshot()["forward_equivalent_positions"]
-    remaining = budget - current
-    if remaining < 0:
-        raise RuntimeError(f"Useful work {current} exceeds the phase's {budget}-position budget")
-    ids = tokenizer.encode(" ".join(REGRESSION), add_special_tokens=False)[:32]
-    prompt = torch.tensor([ids], device=model.device)
-    full_batches, tail = divmod(remaining, 16 * len(ids))
-    rows, residual = divmod(tail, len(ids))
-    with torch.inference_mode():
-        batch = prompt.expand(16, -1).contiguous()
-        for _ in range(full_batches):
-            model(input_ids=batch, use_cache=False, logits_to_keep=1)
-        if rows:
-            model(input_ids=batch[:rows], use_cache=False, logits_to_keep=1)
-        if residual:
-            model(input_ids=prompt[:, :residual], use_cache=False, logits_to_keep=1)
-    if meter.snapshot()["forward_equivalent_positions"] != budget:
-        raise RuntimeError("Frozen forwards did not match the declared work budget")
-    return remaining
-
-
 def run_arm(args, seed, arm, report_path, checkpoint_root):
     adapter = create_sleep_enabled_model(
         str(args.model_path), execution_mode="real", local_files_only=True,
@@ -444,11 +419,6 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
     if arm != "A" and (len(previously_attempted) != len(facts) or backlog):
         raise RuntimeError("The schedule did not expose all facts to its update windows")
     if args.phase7:
-        work["budget_balance_positions"] = match_forward_work(
-            adapter.model, tokenizer, meter, PHASE7_WORK_BUDGET,
-        )
-        work["useful_forward_equivalent_positions"] = work["forward_equivalent_positions"]
-        work.update(meter.snapshot())
         work["layer_norm_training_positions"] = norm_positions
         work["layer_norm_training_scored_tokens"] = sum(step["scored_tokens"] for step in norm_updates)
         work["lora_training_positions"] = reported_positions
@@ -484,6 +454,35 @@ def run_arm(args, seed, arm, report_path, checkpoint_root):
     )
 
 
+def measured_work(work):
+    """Recover measured workload cost from archived runs with post-score forwards."""
+    phases = dict(work["by_phase"])
+    post_score = phases.pop("budget_balance", None)
+    if post_score is None:
+        return work
+
+    forward_positions = sum(phase["positions"] for phase in phases.values())
+    equivalent = forward_positions + 2 * work["training_positions"]
+    discarded = post_score["positions"]
+    if (
+        work["forward_positions"] != forward_positions + discarded
+        or work["forward_equivalent_positions"] != equivalent + discarded
+        or work["useful_forward_equivalent_positions"] != equivalent
+        or work["budget_balance_positions"] != discarded
+    ):
+        raise ValueError("Inconsistent post-score work in the run archive")
+
+    normalized = dict(work)
+    del normalized["useful_forward_equivalent_positions"], normalized["budget_balance_positions"]
+    normalized.update(
+        by_phase=phases,
+        forward_positions=forward_positions,
+        forward_equivalent_positions=equivalent,
+        excluded_post_score_forward_positions=discarded,
+    )
+    return normalized
+
+
 def summarize(output, sleep_only=False, phase7=False):
     arm_keys = tuple(arm for arm in ARMS if (phase7 or arm != "D") and (not sleep_only or arm != "B"))
     adaptive_key = "D" if phase7 else "E"
@@ -508,8 +507,8 @@ def summarize(output, sleep_only=False, phase7=False):
         cycle_steps.update(record.get("steps_per_cycle", STEPS_PER_CYCLE) for record in arms.values())
         fixed, adaptive = arms["C"], arms[adaptive_key]
         if phase7:
-            if {arm["work"]["forward_equivalent_positions"] for arm in arms.values()} != {PHASE7_WORK_BUDGET}:
-                raise RuntimeError(f"Seed {seed} did not match all five work budgets")
+            for arm in arms.values():
+                arm["work"] = measured_work(arm["work"])
             if len({arms[arm]["training_tokens"] for arm in ("B", "C", "D", "E")}) != 1:
                 raise RuntimeError(f"Seed {seed} did not match factual training budgets")
         if fixed["training_tokens"] != adaptive["training_tokens"]:
@@ -565,7 +564,20 @@ def summarize(output, sleep_only=False, phase7=False):
             "meets_adaptive_target": qualifies,
         })
         if phase7:
-            results["seeds"][-1]["layer_norm_effect_recall_pp"] = 100 * (adaptive["recall"] - arms["E"]["recall"])
+            seed_report = results["seeds"][-1]
+            seed_report["layer_norm_effect_recall_pp"] = 100 * (adaptive["recall"] - arms["E"]["recall"])
+            learned = [per_arm[arm] for arm in ("B", "C", "D", "E")]
+            baseline = per_arm["A"]["recall"]
+            seed_report["quality_targets"] = {
+                "new_recall": all(arm["recall"] - baseline >= 0.10 for arm in learned),
+                "earlier_recall": all(
+                    arm["worst_old_recall_change_pp"] is not None
+                    and arm["worst_old_recall_change_pp"] >= -5 for arm in learned
+                ),
+                "general_language_perplexity": all(
+                    arm["perplexity_change_percent"] <= 5 for arm in learned
+                ),
+            }
         print(
             f"seed={seed} {'/'.join(arm_keys)}="
             + "/".join(str(arms[arm]["recall_correct"]) for arm in arm_keys)
@@ -581,10 +593,14 @@ def summarize(output, sleep_only=False, phase7=False):
     results["mean_adaptive_minus_fixed_pp"] = mean(
         row["adaptive_minus_fixed_recall_pp"] for row in results["seeds"]
     )
-    results["passes_expansion_gate"] = all(row["meets_adaptive_target"] for row in results["seeds"])
+    results["passes_expansion_gate"] = all(
+        row["meets_adaptive_target"] and all(row.get("quality_targets", {}).values())
+        for row in results["seeds"]
+    )
     if phase7:
-        results["protocol"]["forward_equivalent_budget_per_arm"] = PHASE7_WORK_BUDGET
-        results["protocol"]["budget_balance"] = "frozen forwards after scoring; useful work reported separately"
+        results["protocol"]["archive_work_accounting"] = (
+            "Post-score forwards are excluded from model work. Archived process time still includes them."
+        )
         results["protocol"]["recalibration_arms"] = ["C", "D"]
         results["protocol"]["pruning"] = False
         results["mean_layer_norm_effect_recall_pp"] = mean(
@@ -597,7 +613,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--sleep-only", action="store_true", help="Run or summarize only static, fixed, and adaptive arms")
-    parser.add_argument("--phase7", action="store_true", help="Run the matched five-arm LayerNorm comparison")
+    parser.add_argument("--phase7", action="store_true", help="Run the five-arm LayerNorm comparison")
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
     run.add_argument("--model-path", type=Path, required=True)
